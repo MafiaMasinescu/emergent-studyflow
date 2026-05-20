@@ -1,0 +1,74 @@
+{
+  "theme_and_archetype": {
+    "theme": "Dark",
+    "archetype": "Archetype 7 (Electric & Neon) Custom User Spec",
+    "vibe": "Futuristic, Premium, Minimalist, Cinematic, High-tech, AI-native, Apple-level polish"
+  },
+  "typography": {
+    "primary_font": "Satoshi",
+    "fallback_font": "Space Grotesk",
+    "headings": {
+      "font_family": "Satoshi",
+      "weight": "800",
+      "tracking": "tracking-tight",
+      "line_height": "leading-none"
+    },
+    "body": {
+      "font_family": "Satoshi",
+      "weight": "400",
+      "tracking": "tracking-normal",
+      "line_height": "leading-relaxed"
+    }
+  },
+  "colors": {
+    "background_main": "#010203",
+    "background_secondary": "#15171A",
+    "background_card": "#1E2228",
+    "accent_primary": "#B4FF00",
+    "text_primary": "#FFFFFF",
+    "text_secondary": "#A1A1AA",
+    "border_default": "rgba(255, 255, 255, 0.10)",
+    "hover_glow": "rgba(180, 255, 0, 0.20)"
+  },
+  "layout_strategy": {
+    "global_structure": "Tauri-compatible, 100vh layout, hidden native scrollbars, custom stylized scrollbars",
+    "notebook_workspace": "3-column layout: Left (Sources Panel: 20%), Center (Chat Interface: 50%), Right (Studio/Notes Panel: 30%)",
+    "spacing_system": "Generous Tailwind padding (p-6, p-8) to ensure premium breathing room",
+    "borders": "Soft radiuses for inner elements (rounded-lg, rounded-xl) combined with sharp outer container borders where necessary. 1px borders with border-white/10"
+  },
+  "surface_styles": {
+    "cards": "Solid #1E2228 with border-white/10, no default shadow, but on hover apply a subtle electric lime glow (drop-shadow-[0_0_15px_rgba(180,255,0,0.15)])",
+    "glassmorphism": "backdrop-blur-xl bg-[#15171A]/70 for sticky headers, command palettes, and floating notes overlay",
+    "accents": "Neon lime (#B4FF00) used strictly for active states, CTA buttons, and AI typing indicators. Do not overuse."
+  },
+  "animation_guidelines": {
+    "library": "Framer Motion",
+    "transitions": "Smooth CSS transitions for hover states (transition-all duration-300 ease-out)",
+    "effects": "Reveal on scroll, animated cards, magnetic buttons, cursor glow, AI typing animations, skeleton loaders",
+    "ai_typing": "Include blinking cursor in accent color (#B4FF00) and staggered opacity fade-in for incoming text blocks"
+  },
+  "key_components": {
+    "sidebar_sources": "Collapsible, lists PDFs/URLs with small file-type icons. Drag and drop zone with dashed border-white/20, turning solid #B4FF00 on drag over.",
+    "chat_interface": "Sticky bottom input dock. Input has frosted glass background, multi-line support, right-aligned send button glowing #B4FF00 when text is present. Citation chips in chat bubbles (small, rounded-full, text-xs, border-white/10).",
+    "studio_panel": "Bento-grid style cards for Audio Overview, Mind Map, Quiz, Briefing Doc, Timeline. Each card has a subtle icon and hover-lift effect (-translate-y-1).",
+    "notes_overlay": "Floating or sliding panel over the Studio. High z-index, strong backdrop blur.",
+    "documentation_page": "VSCode-like interactive file explorer, syntax highlighted code viewer, split pane layout."
+  },
+  "media": {
+    "onboarding_hero_bg": "https://static.prod-images.emergentagent.com/jobs/c82d6fbd-9ed4-4c38-bfba-684e12e3afc9/images/dd55bfc69a4cb01a16743a56d90838f074d4102db87740f0dda524c2f881e1e4.png",
+    "empty_state_documents": "https://static.prod-images.emergentagent.com/jobs/c82d6fbd-9ed4-4c38-bfba-684e12e3afc9/images/423f3f9150cdd9fe03e0836691fc8fe533cf4f49374c32b8841c8e0c367fb2cb.png",
+    "abstract_neon_1": "https://images.unsplash.com/photo-1777789062450-d2c57cb8b15b?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzMzl8MHwxfHNlYXJjaHwyfHxhYnN0cmFjdCUyMGRhcmslMjBncmVlbiUyMG5lb24lMjBsaWdodHxlbnwwfHx8fDE3NzkyNzA4NDV8MA&ixlib=rb-4.1.0&q=85",
+    "abstract_neon_2": "https://images.unsplash.com/photo-1774391368462-0b3bcb562021?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzMzl8MHwxfHNlYXJjaHwxfHxhYnN0cmFjdCUyMGRhcmslMjBncmVlbiUyMG5lb24lMjBsaWdodHxlbnwwfHx8fDE3NzkyNzA4NDV8MA&ixlib=rb-4.1.0&q=85"
+  },
+  "instructions_to_main_agent": [
+    "You MUST use JavaScript (.js, .jsx), NO TypeScript (.ts, .tsx).",
+    "Translate hex codes into exact Tailwind CSS variables in index.css (e.g., --background: 1 2 3; --primary: 180 255 0;) so Shadcn components adopt them seamlessly.",
+    "Implement the 3-column layout strictly using CSS Grid or Flexbox with h-screen and overflow-hidden on the main container to prevent window scrolling. Each column handles its own internal scrollbar.",
+    "For the Studio Panel, build a Bento grid layout (2 columns max) for the generated artifacts (Audio, Quiz, Timeline).",
+    "All interactive elements MUST have 'data-testid' attributes (e.g., data-testid='sidebar-toggle', data-testid='chat-input').",
+    "Install and use 'lucide-react' for icons. No other icon library is needed unless specified.",
+    "Use Framer Motion (<motion.div>) for all panel entrances, chat message streaming, and hover glows.",
+    "Ensure 'Tauri-compatible' architecture by using hash routing (HashRouter) instead of BrowserRouter if you handle routing, and avoid Node-specific or window-dependent apis that break in webviews.",
+    "For typography, import Satoshi from fontshare or standard General Sans, apply globally."
+  ]
+}
