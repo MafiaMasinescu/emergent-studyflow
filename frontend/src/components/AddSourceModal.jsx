@@ -70,7 +70,7 @@ export default function AddSourceModal({ notebookId, open, onOpenChange, onAdded
       for (const file of files) {
         const src = await uploadSource(notebookId, file);
         toast.success(`Indexed ${src.name}`, {
-          description: `${src.chunk_count} chunks · ${src.size_kb} KB`,
+          description: `${src.chunk_count} chunk${src.chunk_count === 1 ? "" : "s"} · ${src.size_kb} KB`,
         });
         onAdded?.(src);
       }

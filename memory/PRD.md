@@ -39,26 +39,39 @@ Build a NotebookLM-style AI study workspace ("StudyFlow AI"). Iteration 1 must m
 - All interactive elements expose `data-testid`.
 - Tauri-friendly: HashRouter, no window-only APIs.
 
-## P0 / P1 / P2 backlog (next iterations)
-**P0** (NotebookLM gaps)
-- Real file ingestion (PDF/TXT parsing) — currently mocked.
-- Wire real provider (Ollama / OpenRouter / Gemini) via Settings.
-- Audio Overview generator with real TTS.
-- Real semantic retrieval (embeddings index) → citation accuracy.
+## Implemented in v2.0 (2026-05)
+- **Real multi-provider LLM** integration (OpenAI, OpenRouter, Gemini, Anthropic, Ollama) via `llm_client.py` (httpx, async). Gemini systemInstruction + Anthropic separate `system` field mappings.
+- **Settings persistence** in MongoDB. API keys never echoed back (masked preview). Test-connection endpoint with graceful error reporting.
+- **Real PDF parsing** via PyMuPDF + automatic text chunking (220 words, 40 overlap).
+- **BM25 retrieval** over indexed source chunks → real citations even in mock mode.
+- **Multi-chat sessions** per notebook with inline rename, delete, auto-title from first message.
+- **Analytics dashboard**: stat cards, 30-day activity heatmap, source/artifact breakdowns, top notebooks list.
+- **Theme switcher** (StudyFlow Dark / Solar Lime / Aurora Cyan) via CSS variables + localStorage.
+- **Real file upload** (multipart, drag&drop, 25MB cap) at `/api/notebooks/{id}/sources/upload`.
+- Inline citation chips with stable test ids.
+- 35/35 backend pytest tests passing.
 
-**P1** (StudyFlow extras requested)
-- Analytics & progress dashboard with heatmaps + quiz performance.
+## P0 / P1 / P2 backlog
+**P0** (NotebookLM gaps remaining)
+- Audio Overview generator with real TTS (ElevenLabs / OpenAI TTS).
+- Real Studio artifacts (briefing/quiz/mind-map) generated from the LLM instead of mock data.
+- Web fetch for URL sources (currently saved as references only).
+- API key encryption at rest (currently plaintext in MongoDB — UI copy promises encryption).
+
+**P1**
+- Multi-modal chat (image + audio attachments).
+- Streaming responses (UI scaffold ready via settings.streaming).
 - Knowledge graph view (full interactive).
-- Multi-chat sessions per notebook.
 - File-management system (folders, smart tags).
+- Export artifacts to PDF / Markdown.
 
 **P2** (polish)
-- Theme switcher (Solar Lime / Aurora Cyan presets already stubbed).
-- Tauri Rust shell + CLI build script.
 - Mobile-optimised compact view.
-- Share/export artifacts.
+- Tauri Rust shell + CLI build script.
+- Public share links (read-only notebook view).
+- Workspace presets / templates.
 
 ## Next tasks
-1. Run end-to-end testing across backend + UI.
-2. Connect real LLM via Settings page once user supplies key/provider.
-3. Replace mock studio artifacts with real generation pipelines.
+1. Wire a real LLM provider end-to-end (user pastes key → real responses with grounded BM25 retrieval).
+2. Audio Overview + TTS integration (needs ElevenLabs or OpenAI TTS API key).
+3. Encrypt API keys at rest (Fernet + master key from env).

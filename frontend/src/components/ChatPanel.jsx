@@ -50,6 +50,7 @@ function renderWithCitations(text, citations) {
     parts.push(
       <span
         key={key++}
+        data-testid={`inline-citation-${m[1]}`}
         className="sf-chip mx-0.5 align-baseline"
         title={c?.snippet || `Source ${m[1]}`}
       >
