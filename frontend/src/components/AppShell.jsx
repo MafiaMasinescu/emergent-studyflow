@@ -3,16 +3,17 @@ import { motion, AnimatePresence } from "framer-motion";
 import {
   LayoutGrid,
   Settings as SettingsIcon,
-  BookOpen,
   Command,
   Sparkles,
   FileCode2,
+  BarChart3,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import CommandPalette from "@/components/CommandPalette";
 
 const NAV = [
   { to: "/", icon: LayoutGrid, label: "Notebooks" },
+  { to: "/analytics", icon: BarChart3, label: "Analytics" },
   { to: "/docs", icon: FileCode2, label: "Developer Docs" },
   { to: "/settings", icon: SettingsIcon, label: "Settings" },
 ];

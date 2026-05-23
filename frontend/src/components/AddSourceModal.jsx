@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   Dialog,
   DialogContent,
@@ -18,8 +18,9 @@ import {
   Youtube,
   Globe,
   Sparkles,
+  Loader2,
 } from "lucide-react";
-import { addSource } from "@/lib/api";
+import { addSource, uploadSource } from "@/lib/api";
 import { toast } from "sonner";
 
 const EMOJI_BY_TYPE = {
@@ -36,6 +37,8 @@ export default function AddSourceModal({ notebookId, open, onOpenChange, onAdded
   const [textName, setTextName] = useState("");
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const fileRef = useRef(null);
 
   const close = () => {
     setText("");
@@ -49,12 +52,32 @@ export default function AddSourceModal({ notebookId, open, onOpenChange, onAdded
     try {
       const src = await addSource(notebookId, payload);
       toast.success("Source added", {
-        description: `${EMOJI_BY_TYPE[src.type] || "📄"} ${src.name}`,
+        description: `${EMOJI_BY_TYPE[src.type] || "📄"} ${src.name} · ${src.chunk_count} chunks`,
       });
       onAdded?.(src);
       close();
     } catch (e) {
       toast.error("Failed to add source");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFiles = async (files) => {
+    if (!files || files.length === 0) return;
+    setBusy(true);
+    try {
+      for (const file of files) {
+        const src = await uploadSource(notebookId, file);
+        toast.success(`Indexed ${src.name}`, {
+          description: `${src.chunk_count} chunks · ${src.size_kb} KB`,
+        });
+        onAdded?.(src);
+      }
+      close();
+    } catch (e) {
+      const msg = e?.response?.data?.detail || e.message || "Upload failed";
+      toast.error("Upload failed", { description: msg });
     } finally {
       setBusy(false);
     }
@@ -81,14 +104,7 @@ export default function AddSourceModal({ notebookId, open, onOpenChange, onAdded
       name: url.replace(/^https?:\/\//, "").slice(0, 80),
       type,
       url,
-    });
-  };
-
-  const mockFileUpload = (name, type = "pdf") => {
-    submit({
-      name,
-      type,
-      content: `Mock content extracted from ${name}. In production, this would be the parsed text from the uploaded file.`,
+      content: `[Reference URL] ${url}\n\n(Web fetch coming in iteration 3 — for now this acts as a bookmark within the notebook.)`,
     });
   };
 
@@ -104,7 +120,8 @@ export default function AddSourceModal({ notebookId, open, onOpenChange, onAdded
             Add sources
           </DialogTitle>
           <DialogDescription className="text-zinc-400">
-            Sources let StudyFlow ground its answers in the materials you trust.
+            Drop a PDF, paste text, or link a URL. Everything is chunked and
+            indexed for grounded chat.
           </DialogDescription>
         </DialogHeader>
 
@@ -122,35 +139,45 @@ export default function AddSourceModal({ notebookId, open, onOpenChange, onAdded
           </TabsList>
 
           <TabsContent value="upload" className="mt-4">
-            <div className="border-2 border-dashed border-white/15 hover:border-[#B4FF00]/50 rounded-xl p-10 text-center transition-colors">
-              <Upload className="w-8 h-8 mx-auto text-zinc-400 mb-3" />
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                handleFiles(Array.from(e.dataTransfer.files || []));
+              }}
+              data-testid="upload-dropzone"
+              className={`border-2 border-dashed rounded-xl p-10 text-center transition-colors cursor-pointer ${
+                dragOver
+                  ? "border-[#B4FF00] bg-[#B4FF00]/5"
+                  : "border-white/15 hover:border-[#B4FF00]/50"
+              }`}
+              onClick={() => fileRef.current?.click()}
+            >
+              <input
+                ref={fileRef}
+                type="file"
+                hidden
+                multiple
+                accept=".pdf,.txt,.md,.markdown,.json,.csv"
+                data-testid="file-input"
+                onChange={(e) => handleFiles(Array.from(e.target.files || []))}
+              />
+              {busy ? (
+                <Loader2 className="w-7 h-7 mx-auto sf-accent-text animate-spin" />
+              ) : (
+                <Upload className="w-8 h-8 mx-auto text-zinc-400 mb-3" />
+              )}
               <p className="text-sm text-zinc-300 font-medium">
-                Drop a file here or pick a sample
+                Drop files here or click to browse
               </p>
               <p className="text-xs text-zinc-500 mt-1">
-                PDF, TXT, MD — up to 50MB (mock for now)
+                PDF, TXT, MD, JSON — up to 25MB. Parsed and indexed locally.
               </p>
-              <div className="flex flex-wrap gap-2 justify-center mt-5">
-                {[
-                  ["Intro_to_RAG.pdf", "pdf"],
-                  ["Active_Recall.pdf", "pdf"],
-                  ["Lecture_Notes.md", "markdown"],
-                  ["Syllabus.txt", "text"],
-                ].map(([name, type]) => (
-                  <Button
-                    key={name}
-                    data-testid={`sample-source-${name}`}
-                    disabled={busy}
-                    variant="outline"
-                    size="sm"
-                    onClick={() => mockFileUpload(name, type)}
-                    className="bg-white/5 border-white/10 hover:bg-[#B4FF00]/10 hover:border-[#B4FF00]/40 hover:text-[#B4FF00]"
-                  >
-                    <FileText className="w-3.5 h-3.5 mr-1.5" />
-                    {name}
-                  </Button>
-                ))}
-              </div>
             </div>
           </TabsContent>
 
@@ -181,6 +208,10 @@ export default function AddSourceModal({ notebookId, open, onOpenChange, onAdded
                 <Youtube className="w-4 h-4 mr-1.5" /> Add YouTube
               </Button>
             </div>
+            <p className="text-[11px] text-zinc-500">
+              Note: full URL fetching ships in iteration 3. For now, links are
+              saved as references.
+            </p>
           </TabsContent>
 
           <TabsContent value="text" className="mt-4 space-y-3">
@@ -205,7 +236,12 @@ export default function AddSourceModal({ notebookId, open, onOpenChange, onAdded
               onClick={submitText}
               className="sf-btn-accent"
             >
-              <Type className="w-4 h-4 mr-1.5" /> Add as source
+              {busy ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Type className="w-4 h-4 mr-1.5" />
+              )}
+              Add as source
             </Button>
           </TabsContent>
         </Tabs>

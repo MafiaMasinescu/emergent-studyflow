@@ -34,10 +34,42 @@ function TypingDots() {
   );
 }
 
+function renderWithCitations(text, citations) {
+  // Highlight [n] markers; keep simple inline rendering
+  const parts = [];
+  const re = /\[(\d+)\]/g;
+  let last = 0;
+  let m;
+  let key = 0;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) {
+      parts.push(<span key={key++}>{text.slice(last, m.index)}</span>);
+    }
+    const idx = parseInt(m[1], 10) - 1;
+    const c = citations?.[idx];
+    parts.push(
+      <span
+        key={key++}
+        className="sf-chip mx-0.5 align-baseline"
+        title={c?.snippet || `Source ${m[1]}`}
+      >
+        [{m[1]}] {c?.source_name || ""}
+      </span>
+    );
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) {
+    parts.push(<span key={key++}>{text.slice(last)}</span>);
+  }
+  return parts;
+}
+
 export default function ChatPanel({
   notebookId,
   notebook,
   sources,
+  sessionId,
+  onSessionUpdated,
   onNoteCreated,
 }) {
   const [messages, setMessages] = useState([]);
@@ -46,8 +78,9 @@ export default function ChatPanel({
   const scrollerRef = useRef(null);
 
   useEffect(() => {
-    listChat(notebookId).then(setMessages).catch(() => {});
-  }, [notebookId]);
+    if (!sessionId) return;
+    listChat(notebookId, sessionId).then(setMessages).catch(() => {});
+  }, [notebookId, sessionId]);
 
   useEffect(() => {
     const el = scrollerRef.current;
@@ -59,7 +92,6 @@ export default function ChatPanel({
     if (!value || sending) return;
     setInput("");
     setSending(true);
-    // optimistic user message
     const tempUser = {
       id: `tmp-${Date.now()}`,
       role: "user",
@@ -69,13 +101,14 @@ export default function ChatPanel({
     };
     setMessages((m) => [...m, tempUser]);
     try {
-      const [, ai] = await sendChat(notebookId, value);
+      const [, ai] = await sendChat(notebookId, value, sessionId);
       setMessages((m) =>
         m.filter((x) => x.id !== tempUser.id).concat([
           { ...tempUser, id: `${ai.id}-u` },
           ai,
         ])
       );
+      onSessionUpdated?.();
     } catch (e) {
       toast.error("Failed to send message");
       setMessages((m) => m.filter((x) => x.id !== tempUser.id));
@@ -93,7 +126,8 @@ export default function ChatPanel({
 
   const clear = async () => {
     setMessages([]);
-    await clearChat(notebookId).catch(() => {});
+    await clearChat(notebookId, sessionId).catch(() => {});
+    onSessionUpdated?.();
   };
 
   const saveAsNote = async (msg) => {
@@ -116,7 +150,6 @@ export default function ChatPanel({
       data-testid="chat-panel"
       className="flex-1 min-w-0 flex flex-col sf-bg relative"
     >
-      {/* Header */}
       <header className="sf-glass border-b border-white/5 px-6 py-3.5 flex items-center justify-between z-10">
         <div className="min-w-0">
           <div className="flex items-center gap-2 text-[11px] text-zinc-500 uppercase tracking-wider">
@@ -146,7 +179,6 @@ export default function ChatPanel({
         </div>
       </header>
 
-      {/* Messages */}
       <div
         ref={scrollerRef}
         className="flex-1 overflow-y-auto px-6 py-6"
@@ -213,8 +245,10 @@ export default function ChatPanel({
                       : "sf-card group/msg relative"
                   }`}
                 >
-                  {m.content}
-                  {m.citations?.length > 0 && (
+                  {m.role === "assistant"
+                    ? renderWithCitations(m.content, m.citations)
+                    : m.content}
+                  {m.role === "assistant" && m.citations?.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 mt-3 pt-3 border-t border-white/5">
                       {m.citations.map((c, idx) => (
                         <span
@@ -260,7 +294,6 @@ export default function ChatPanel({
         </div>
       </div>
 
-      {/* Composer */}
       <div className="px-6 pb-6 pt-2">
         <div className="max-w-3xl mx-auto sf-glass rounded-2xl p-2 flex items-end gap-2">
           <Textarea
@@ -291,8 +324,8 @@ export default function ChatPanel({
           </button>
         </div>
         <p className="text-[10px] text-zinc-600 text-center mt-2">
-          StudyFlow uses a mock model in this iteration. Connect your own API
-          key in Settings later.
+          Configure your AI provider in Settings · falls back to a mock model if
+          no key is set.
         </p>
       </div>
     </section>
