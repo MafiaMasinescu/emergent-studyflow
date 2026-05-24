@@ -209,8 +209,8 @@ export default function AddSourceModal({ notebookId, open, onOpenChange, onAdded
               </Button>
             </div>
             <p className="text-[11px] text-zinc-500">
-              Note: full URL fetching ships in iteration 3. For now, links are
-              saved as references.
+              Web pages are fetched server-side, cleaned, and indexed for
+              grounded chat. YouTube transcript fetching ships in iteration 4.
             </p>
           </TabsContent>
 

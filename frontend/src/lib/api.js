@@ -24,6 +24,8 @@ export const listSources = (nbId) =>
   client.get(`/notebooks/${nbId}/sources`).then((r) => r.data);
 export const addSource = (nbId, payload) =>
   client.post(`/notebooks/${nbId}/sources`, payload).then((r) => r.data);
+export const addUrlSource = (nbId, url) =>
+  client.post(`/notebooks/${nbId}/sources/url`, { url }).then((r) => r.data);
 export const uploadSource = (nbId, file, name) => {
   const fd = new FormData();
   fd.append("file", file);
@@ -41,6 +43,21 @@ export const updateSourceSelection = (nbId, sourceId, selected) =>
 export const deleteSource = (nbId, sourceId) =>
   client.delete(`/notebooks/${nbId}/sources/${sourceId}`).then((r) => r.data);
 
+// Capabilities
+export const listCapabilities = () =>
+  client.get("/capabilities").then((r) => r.data);
+export const getModelCapabilities = (model) =>
+  client.get(`/capabilities/${encodeURIComponent(model)}`).then((r) => r.data);
+
+// TTS
+export const ttsStatus = () => client.get("/tts/status").then((r) => r.data);
+export const ttsSynthesize = (text, language = "en") =>
+  client.post("/tts/synthesize", { text, language }).then((r) => r.data);
+
+// Artifact export
+export const exportArtifactUrl = (nbId, artifactId) =>
+  `${API}/notebooks/${nbId}/studio/${artifactId}/export.md`;
+
 // Sessions
 export const listSessions = (nbId) =>
   client.get(`/notebooks/${nbId}/sessions`).then((r) => r.data);
@@ -56,9 +73,13 @@ export const listChat = (nbId, sid) =>
   client
     .get(`/notebooks/${nbId}/chat`, { params: sid ? { session_id: sid } : {} })
     .then((r) => r.data);
-export const sendChat = (nbId, content, sid) =>
+export const sendChat = (nbId, content, sid, attachments = []) =>
   client
-    .post(`/notebooks/${nbId}/chat`, { content }, { params: sid ? { session_id: sid } : {} })
+    .post(
+      `/notebooks/${nbId}/chat`,
+      { content, attachments },
+      { params: sid ? { session_id: sid } : {} }
+    )
     .then((r) => r.data);
 export const clearChat = (nbId, sid) =>
   client

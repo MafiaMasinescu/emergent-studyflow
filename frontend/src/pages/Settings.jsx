@@ -144,9 +144,13 @@ export default function Settings() {
             Settings
           </h1>
           <p className="text-sm text-zinc-400 mt-3 max-w-xl">
-            Bring your own AI provider. StudyFlow never sees your key after you
-            paste it — it's stored encrypted server-side and used only when you
-            chat.
+            Bring your own AI provider — keys are optional. The app works in
+            mock/demo mode without any key.
+          </p>
+          <p className="text-[11px] text-amber-300/80 mt-2 max-w-xl bg-amber-500/[0.04] border border-amber-500/20 rounded-md px-3 py-2">
+            ⚠️ Demo only: API keys are <strong>not</strong> encrypted in this
+            web prototype. Real secure desktop storage (OS keychain) ships with
+            the Tauri version.
           </p>
         </motion.div>
 

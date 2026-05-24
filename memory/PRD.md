@@ -51,6 +51,19 @@ Build a NotebookLM-style AI study workspace ("StudyFlow AI"). Iteration 1 must m
 - Inline citation chips with stable test ids.
 - 35/35 backend pytest tests passing.
 
+## Implemented in v2.1 (2026-05)
+- **Local Piper TTS** for Audio Overview — bundled EN (`en_US-ryan-high`) + RO (`ro_RO-mihai-medium`) ONNX voices at `/app/models/tts/{lang}/voice.onnx`. Lazy-loaded `tts_service.py` with `TTSUnavailableError` for graceful missing-model errors. Audio served via `/api/audio/*.wav` static mount.
+- **Audio Overview UI**: EN/RO language picker, real Generate-audio button, HTML5 audio player with controls, error banner when voice model missing.
+- **Real LLM Studio artifacts** (all 7 types): when a non-mock provider is configured, `llm_generate_artifact()` builds a grounded prompt from selected sources and parses JSON output. Falls back to mock + visible DEMO badge when LLM fails or no key is set.
+- **Web-fetch URL sources** via `web_fetch.py` (httpx + trafilatura) at `POST /api/notebooks/{id}/sources/url` — fetches page, extracts clean readable text, indexes chunks. Returns clear 422 on empty pages / 502 on network errors.
+- **Model capability registry** (`capabilities.py`) — 25+ models with text/images/streaming/tools flags. Image attachments are gated UI-side AND server-side dropped if model lacks vision.
+- **Image attachments in chat** — PNG/JPG/WEBP up to 4MB each, base64-encoded, preview thumbnails with X button. Hard capability check: button disabled + warning banner when current model is text-only.
+- **Markdown export** for any Studio artifact: `GET /api/notebooks/{id}/studio/{aid}/export.md`. `.md` download button in artifact viewer header.
+- **DEMO badges** on mock/demo artifacts AND assistant chat messages (`m.meta.demo`).
+- **Interactive Mind Map** view (SVG-based, zoom in/out, click-to-select node detail panel).
+- **ApiKeyVault abstraction** (`apiKeyVault.js`) — delegates to backend in web prototype with clear TODO for Tauri OS-keychain migration.
+- Settings copy updated to clearly disclose "demo-only" key storage.
+
 ## P0 / P1 / P2 backlog
 **P0** (NotebookLM gaps remaining)
 - Audio Overview generator with real TTS (ElevenLabs / OpenAI TTS).

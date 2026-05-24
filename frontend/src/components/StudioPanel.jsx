@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Headphones,
@@ -11,12 +11,23 @@ import {
   Sparkles,
   X,
   Play,
+  Pause,
   StickyNote,
-  Plus,
+  Download,
+  Loader2,
 } from "lucide-react";
-import { listStudio, generateStudio } from "@/lib/api";
+import {
+  listStudio,
+  generateStudio,
+  ttsSynthesize,
+  ttsStatus,
+  exportArtifactUrl,
+  API,
+} from "@/lib/api";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+
+const BACKEND_BASE = (process.env.REACT_APP_BACKEND_URL || "").replace(/\/$/, "");
 
 const STUDIO_CARDS = [
   {
@@ -140,60 +151,308 @@ function QuizCard({ data }) {
   );
 }
 
-function ArtifactDetail({ artifact }) {
-  const d = artifact.data || {};
-  if (artifact.type === "audio_overview") {
-    return (
-      <div className="space-y-4">
-        <div className="sf-card p-4 flex items-center gap-3">
-          <button className="w-11 h-11 rounded-full sf-accent-bg flex items-center justify-center hover:shadow-[0_0_20px_rgba(180,255,0,0.5)] transition">
-            <Play className="w-4 h-4 ml-0.5" />
-          </button>
+function AudioOverviewPlayer({ data }) {
+  const [language, setLanguage] = useState("en");
+  const [busy, setBusy] = useState(false);
+  const [audioUrl, setAudioUrl] = useState(null);
+  const [error, setError] = useState(null);
+  const [ttsAvailable, setTtsAvailable] = useState({ en: true, ro: true });
+  const audioRef = useRef(null);
+  const [playing, setPlaying] = useState(false);
+
+  useEffect(() => {
+    ttsStatus()
+      .then((s) => {
+        setTtsAvailable({
+          en: !!s.languages?.en?.available,
+          ro: !!s.languages?.ro?.available,
+        });
+      })
+      .catch(() => {});
+  }, []);
+
+  const scriptText =
+    data?.transcript ||
+    data?.transcript_preview ||
+    data?.summary ||
+    "Welcome to StudyFlow AI. This is an audio overview of your selected sources.";
+
+  const generate = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await ttsSynthesize(scriptText.slice(0, 2000), language);
+      // Absolute URL (audio_url starts with /api/...)
+      setAudioUrl(`${BACKEND_BASE}${res.audio_url}`);
+      toast.success(`Audio ready · ${Math.round(res.duration_seconds)}s`);
+    } catch (e) {
+      const msg = e?.response?.data?.detail || e.message || "TTS failed";
+      setError(msg);
+      toast.error("Audio generation failed", { description: msg });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggle = () => {
+    if (!audioRef.current) return;
+    if (playing) audioRef.current.pause();
+    else audioRef.current.play();
+  };
+
+  const langDisabled = !ttsAvailable[language];
+
+  return (
+    <div className="space-y-4">
+      <div className="sf-card p-4 space-y-3">
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] uppercase tracking-wider text-zinc-500">
+            Language
+          </span>
+          <div className="flex gap-1.5">
+            {["en", "ro"].map((lng) => (
+              <button
+                key={lng}
+                onClick={() => setLanguage(lng)}
+                data-testid={`tts-lang-${lng}`}
+                disabled={!ttsAvailable[lng]}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium border transition ${
+                  language === lng
+                    ? "bg-[#B4FF00]/15 border-[#B4FF00]/40 text-[#B4FF00]"
+                    : "bg-white/5 border-white/10 text-zinc-400 hover:text-white"
+                } ${!ttsAvailable[lng] ? "opacity-40 cursor-not-allowed" : ""}`}
+                title={
+                  ttsAvailable[lng]
+                    ? `Synthesize in ${lng.toUpperCase()}`
+                    : `Voice model for ${lng.toUpperCase()} not installed`
+                }
+              >
+                {lng.toUpperCase()}
+              </button>
+            ))}
+          </div>
+          <span className="ml-auto text-[10px] text-zinc-500">
+            Local Piper TTS
+          </span>
+        </div>
+
+        <div className="flex items-center gap-3">
+          {audioUrl ? (
+            <button
+              onClick={toggle}
+              data-testid="tts-play-pause"
+              className="w-11 h-11 rounded-full sf-accent-bg flex items-center justify-center hover:shadow-[0_0_20px_rgba(180,255,0,0.5)] transition"
+            >
+              {playing ? (
+                <Pause className="w-4 h-4" />
+              ) : (
+                <Play className="w-4 h-4 ml-0.5" />
+              )}
+            </button>
+          ) : (
+            <Button
+              data-testid="tts-generate-btn"
+              onClick={generate}
+              disabled={busy || langDisabled}
+              className="sf-btn-accent"
+            >
+              {busy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Headphones className="w-3.5 h-3.5" />
+              )}
+              Generate audio
+            </Button>
+          )}
           <div className="flex-1 min-w-0">
             <p className="text-sm font-semibold">
-              Deep dive · {Math.round((d.duration_seconds || 0) / 60)} min
+              Hosts: {(data?.hosts || ["Alex", "Jordan"]).join(" & ")}
             </p>
-            <p className="text-xs text-zinc-500">
-              Hosts: {(d.hosts || []).join(" & ")}
+            <p className="text-[11px] text-zinc-500">
+              {audioUrl
+                ? "Tap play to listen — Piper local synthesis"
+                : langDisabled
+                  ? `${language.toUpperCase()} voice not installed`
+                  : "Click Generate to synthesize"}
             </p>
           </div>
         </div>
-        <p className="text-sm text-zinc-300 leading-relaxed">{d.summary}</p>
-        <pre className="text-xs text-zinc-400 font-mono whitespace-pre-wrap p-3 bg-white/[0.02] rounded-lg border border-white/5">
-          {d.transcript_preview}
-        </pre>
+
+        {audioUrl && (
+          <audio
+            ref={audioRef}
+            src={audioUrl}
+            data-testid="tts-audio-element"
+            onPlay={() => setPlaying(true)}
+            onPause={() => setPlaying(false)}
+            onEnded={() => setPlaying(false)}
+            controls
+            className="w-full mt-2 [&::-webkit-media-controls-panel]:bg-black/40"
+          />
+        )}
+
+        {error && (
+          <p className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-md px-3 py-2">
+            {error}
+          </p>
+        )}
+      </div>
+
+      <p className="text-sm text-zinc-300 leading-relaxed">{data?.summary}</p>
+      <pre className="text-xs text-zinc-400 font-mono whitespace-pre-wrap p-3 bg-white/[0.02] rounded-lg border border-white/5 max-h-64 overflow-y-auto">
+        {scriptText}
+      </pre>
+    </div>
+  );
+}
+
+function MindMapView({ data }) {
+  const [selected, setSelected] = useState(null);
+  const [zoom, setZoom] = useState(1);
+  const nodes = data?.nodes || [];
+  const edges = data?.edges || [];
+  if (!nodes.length) {
+    return (
+      <div className="sf-card p-6 text-center text-zinc-500 text-sm">
+        Mind map is empty.
       </div>
     );
   }
-  if (artifact.type === "mind_map") {
-    return (
-      <div className="relative h-72 sf-card p-4 overflow-hidden">
+
+  // Layout: first node = root (center), rest around
+  const W = 420;
+  const H = 320;
+  const cx = W / 2;
+  const cy = H / 2;
+  const positions = {};
+  positions[nodes[0].id] = { x: cx, y: cy, root: true };
+  const ring = nodes.slice(1);
+  ring.forEach((n, i) => {
+    const angle = (i / Math.max(1, ring.length)) * Math.PI * 2 - Math.PI / 2;
+    const r = 120;
+    positions[n.id] = {
+      x: cx + Math.cos(angle) * r,
+      y: cy + Math.sin(angle) * r,
+    };
+  });
+
+  return (
+    <div className="space-y-3">
+      <div className="sf-card p-3 relative overflow-hidden" data-testid="mindmap-view">
         <div className="absolute inset-0 sf-grid-overlay" />
-        <div className="relative h-full flex items-center justify-center">
-          <div className="absolute w-24 h-24 rounded-full bg-[#B4FF00]/10 border border-[#B4FF00]/30 flex items-center justify-center text-xs font-semibold text-[#B4FF00]">
-            {d.nodes?.[0]?.label || "Core"}
-          </div>
-          {d.nodes?.slice(1).map((n, i) => {
-            const angle = (i / (d.nodes.length - 1)) * Math.PI * 2;
-            const r = 110;
-            const x = Math.cos(angle) * r;
-            const y = Math.sin(angle) * r;
-            return (
-              <motion.div
-                key={n.id}
-                initial={{ opacity: 0, scale: 0.6 }}
-                animate={{ opacity: 1, scale: 1 }}
-                transition={{ delay: i * 0.08 }}
-                className="absolute text-[11px] px-2.5 py-1.5 rounded-lg sf-card border-white/10"
-                style={{ transform: `translate(${x}px, ${y}px)` }}
-              >
-                {n.label}
-              </motion.div>
-            );
-          })}
+        <div className="relative" style={{ height: H }}>
+          <svg
+            viewBox={`0 0 ${W} ${H}`}
+            className="w-full h-full"
+            style={{ transform: `scale(${zoom})`, transformOrigin: "center" }}
+          >
+            {edges.map(([from, to], i) => {
+              const a = positions[from];
+              const b = positions[to];
+              if (!a || !b) return null;
+              return (
+                <line
+                  key={i}
+                  x1={a.x}
+                  y1={a.y}
+                  x2={b.x}
+                  y2={b.y}
+                  stroke="rgba(180,255,0,0.25)"
+                  strokeWidth="1"
+                />
+              );
+            })}
+            {nodes.map((n) => {
+              const p = positions[n.id];
+              if (!p) return null;
+              const isRoot = p.root;
+              const isSel = selected?.id === n.id;
+              return (
+                <g
+                  key={n.id}
+                  data-testid={`mindmap-node-${n.id}`}
+                  onClick={() => setSelected(n)}
+                  className="cursor-pointer"
+                >
+                  <circle
+                    cx={p.x}
+                    cy={p.y}
+                    r={isRoot ? 36 : 26}
+                    fill={
+                      isRoot
+                        ? "rgba(180,255,0,0.15)"
+                        : isSel
+                          ? "rgba(180,255,0,0.18)"
+                          : "rgba(255,255,255,0.04)"
+                    }
+                    stroke={
+                      isSel
+                        ? "rgba(180,255,0,0.9)"
+                        : isRoot
+                          ? "rgba(180,255,0,0.5)"
+                          : "rgba(255,255,255,0.15)"
+                    }
+                    strokeWidth={isSel ? 2 : 1}
+                  />
+                  <text
+                    x={p.x}
+                    y={p.y + 4}
+                    textAnchor="middle"
+                    fill={isRoot ? "#B4FF00" : "#fff"}
+                    fontSize={isRoot ? 11 : 10}
+                    fontWeight={isRoot ? 700 : 500}
+                  >
+                    {(n.label || "").slice(0, 18)}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+        <div className="absolute top-2 right-2 flex gap-1">
+          <button
+            onClick={() => setZoom((z) => Math.max(0.6, z - 0.1))}
+            data-testid="mindmap-zoom-out"
+            className="w-7 h-7 rounded-md bg-white/5 border border-white/10 text-zinc-300 text-sm hover:text-[#B4FF00]"
+          >
+            −
+          </button>
+          <button
+            onClick={() => setZoom((z) => Math.min(2, z + 0.1))}
+            data-testid="mindmap-zoom-in"
+            className="w-7 h-7 rounded-md bg-white/5 border border-white/10 text-zinc-300 text-sm hover:text-[#B4FF00]"
+          >
+            +
+          </button>
         </div>
       </div>
-    );
+      {selected && (
+        <div
+          className="sf-card p-4"
+          data-testid={`mindmap-detail-${selected.id}`}
+        >
+          <p className="text-[10px] uppercase tracking-wider text-zinc-500">
+            Node
+          </p>
+          <p className="text-sm font-semibold mt-1">{selected.label}</p>
+          <p className="text-xs text-zinc-400 mt-2 leading-relaxed">
+            Connected via {edges.filter((e) => e.includes(selected.id)).length}{" "}
+            edge(s). In a future iteration this panel will show citations and
+            related sources for the concept.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ArtifactDetail({ artifact }) {
+  const d = artifact.data || {};
+  if (artifact.type === "audio_overview") {
+    return <AudioOverviewPlayer data={d} />;
+  }
+  if (artifact.type === "mind_map") {
+    return <MindMapView data={d} />;
   }
   if (artifact.type === "quiz") return <QuizCard data={d} />;
   if (artifact.type === "briefing_doc")
@@ -403,16 +662,48 @@ export default function StudioPanel({
             data-testid="artifact-viewer"
           >
             <header className="px-5 py-3 border-b border-white/5 flex items-center justify-between">
-              <h3 className="text-sm font-semibold tracking-tight">
-                {active.title}
-              </h3>
-              <button
-                onClick={() => setActive(null)}
-                className="w-7 h-7 rounded-md text-zinc-400 hover:text-white hover:bg-white/5 flex items-center justify-center"
-                data-testid="close-artifact"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2 min-w-0">
+                <h3 className="text-sm font-semibold tracking-tight truncate">
+                  {active.title}
+                </h3>
+                {active.data?._meta?.demo && (
+                  <span
+                    data-testid="artifact-demo-badge"
+                    className="px-1.5 py-0.5 text-[9px] uppercase tracking-wider font-semibold rounded bg-amber-500/15 border border-amber-400/30 text-amber-300"
+                    title="Demo content — configure a real LLM provider in Settings to get LLM-generated artifacts."
+                  >
+                    Demo
+                  </span>
+                )}
+                {active.data?._meta?.provider &&
+                  active.data._meta.provider !== "mock" && (
+                    <span
+                      className="px-1.5 py-0.5 text-[9px] uppercase tracking-wider font-semibold rounded bg-[#B4FF00]/10 border border-[#B4FF00]/30 text-[#B4FF00]"
+                      title={`Generated by ${active.data._meta.provider} · ${active.data._meta.model}`}
+                    >
+                      {active.data._meta.provider}
+                    </span>
+                  )}
+              </div>
+              <div className="flex items-center gap-1">
+                <a
+                  href={exportArtifactUrl(active.notebook_id, active.id)}
+                  download
+                  data-testid="export-artifact-md"
+                  className="px-2 py-1.5 rounded-md text-xs text-zinc-400 hover:text-[#B4FF00] hover:bg-white/5 flex items-center gap-1.5 transition"
+                  title="Export as Markdown"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  .md
+                </a>
+                <button
+                  onClick={() => setActive(null)}
+                  className="w-7 h-7 rounded-md text-zinc-400 hover:text-white hover:bg-white/5 flex items-center justify-center"
+                  data-testid="close-artifact"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </header>
             <div className="flex-1 overflow-y-auto p-5">
               <ArtifactDetail artifact={active} />

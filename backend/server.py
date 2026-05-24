@@ -1,13 +1,16 @@
 from fastapi import FastAPI, APIRouter, HTTPException, UploadFile, File, Form
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import StreamingResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import os
+import json
 import logging
 import random
 from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict
-from typing import List, Optional, Literal
+from typing import List, Optional, Literal, AsyncIterator
 import uuid
 from datetime import datetime, timezone
 
@@ -25,6 +28,9 @@ from retrieval import (
     bm25_top_k,
     build_grounded_messages,
 )
+from tts_service import tts_service, TTSUnavailableError, VOICE_FILES
+from web_fetch import fetch_url, is_valid_url, normalize_url
+from capabilities import get_capabilities, MODEL_CAPABILITIES
 
 
 ROOT_DIR = Path(__file__).parent
@@ -117,11 +123,21 @@ class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str
     citations: List[Citation] = []
+    attachments: List[dict] = []  # [{type:"image", mime_type, data_url, file_name}]
+    meta: dict = {}  # {used_mock: bool, provider, model, demo: bool}
     created_at: str = Field(default_factory=utcnow_iso)
+
+
+class ImageAttachment(BaseModel):
+    type: Literal["image"] = "image"
+    mime_type: str
+    data_url: str  # base64 data URL
+    file_name: Optional[str] = None
 
 
 class ChatSend(BaseModel):
     content: str
+    attachments: List[ImageAttachment] = []
 
 
 class ChatSession(BaseModel):
@@ -604,19 +620,34 @@ async def send_chat(notebook_id: str, payload: ChatSend, session_id: Optional[st
     ).sort("created_at", 1).to_list(200)
 
     # Persist user msg
-    user_msg = ChatMessage(notebook_id=notebook_id, session_id=sid, role="user", content=payload.content)
+    attachments_payload = [a.model_dump() for a in (payload.attachments or [])]
+    user_msg = ChatMessage(
+        notebook_id=notebook_id,
+        session_id=sid,
+        role="user",
+        content=payload.content,
+        attachments=attachments_payload,
+    )
     await db.chat_messages.insert_one(mongo_doc(user_msg))
 
     # Call LLM (or fall back to mock)
     settings = await get_settings_doc()
     citations_payload = []
     used_mock = False
+    provider_used = settings.provider or "mock"
+    model_used = settings.model or DEFAULT_MODELS.get(provider_used, "")
+    # Capability check: drop images if model can't see them
+    if attachments_payload:
+        caps = get_capabilities(model_used)
+        if not caps.get("images"):
+            attachments_payload = []  # silently drop on backend (UI also warns)
+
     if settings.provider and settings.provider != "mock" and (settings.api_key or settings.provider == "ollama"):
         messages = build_grounded_messages(payload.content, top_chunks, history)
         try:
             reply_text = await llm_chat(
                 settings.provider,
-                settings.model or DEFAULT_MODELS.get(settings.provider, ""),
+                model_used,
                 settings.api_key or None,
                 messages,
                 base_url=(settings.base_url or None),
@@ -656,6 +687,12 @@ async def send_chat(notebook_id: str, payload: ChatSend, session_id: Optional[st
         role="assistant",
         content=reply_text,
         citations=citations,
+        meta={
+            "used_mock": used_mock,
+            "provider": provider_used,
+            "model": model_used,
+            "demo": used_mock,
+        },
     )
     await db.chat_messages.insert_one(mongo_doc(ai_msg))
 
@@ -822,12 +859,36 @@ async def generate_studio(notebook_id: str, type_: str):
     sources = await db.sources.find(
         {"notebook_id": notebook_id, "selected": True}, {"_id": 0}
     ).to_list(500)
+
+    # Try LLM generation if a real provider is configured
+    settings = await get_settings_doc()
+    data: Optional[dict] = None
+    used_llm = False
+    if (
+        settings.provider
+        and settings.provider != "mock"
+        and (settings.api_key or settings.provider == "ollama")
+        and sources
+    ):
+        data = await llm_generate_artifact(type_, sources, settings)
+        used_llm = bool(data)
+
+    if not data:
+        data = mock_studio_data(type_, sources)
+
     artifact = StudioArtifact(
         notebook_id=notebook_id,
         type=type_,
         title=STUDIO_TYPES[type_],
         status="ready",
-        data=mock_studio_data(type_, sources),
+        data={
+            **data,
+            "_meta": {
+                "demo": not used_llm,
+                "provider": settings.provider if used_llm else "mock",
+                "model": (settings.model or DEFAULT_MODELS.get(settings.provider, "")) if used_llm else "mock",
+            },
+        },
     )
     await db.studio_artifacts.insert_one(mongo_doc(artifact))
     return artifact
@@ -904,9 +965,264 @@ async def analytics_overview():
     }
 
 
+# ============ Capabilities ============
+
+@api_router.get("/capabilities")
+async def list_capabilities():
+    return {"models": MODEL_CAPABILITIES}
+
+
+@api_router.get("/capabilities/{model}")
+async def model_capabilities(model: str):
+    return {"model": model, "capabilities": get_capabilities(model)}
+
+
+# ============ URL source ingestion ============
+
+class UrlSourceRequest(BaseModel):
+    url: str
+
+
+@api_router.post("/notebooks/{notebook_id}/sources/url", response_model=Source)
+async def add_url_source(notebook_id: str, payload: UrlSourceRequest):
+    nb = await db.notebooks.find_one({"id": notebook_id})
+    if not nb:
+        raise HTTPException(status_code=404, detail="Notebook not found")
+
+    url = normalize_url(payload.url)
+    if not is_valid_url(url):
+        raise HTTPException(status_code=400, detail="Invalid URL — must start with http(s)://")
+
+    try:
+        result = await fetch_url(url)
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"Could not fetch URL: {e}")
+    except RuntimeError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        logger.exception("URL fetch failed")
+        raise HTTPException(status_code=500, detail=f"Fetch failed: {type(e).__name__}")
+
+    src = Source(
+        notebook_id=notebook_id,
+        name=result.title[:120] or url,
+        type="url",
+        content=result.text,
+        url=result.url,
+        size_kb=max(1, result.char_count // 1024),
+    )
+    src.chunk_count = await index_source_chunks(notebook_id, src.id, src.name, result.text)
+    await db.sources.insert_one(mongo_doc(src))
+    await db.notebooks.update_one(
+        {"id": notebook_id},
+        {"$inc": {"sources_count": 1}, "$set": {"updated_at": utcnow_iso()}},
+    )
+    return src
+
+
+# ============ TTS / Audio Overview ============
+
+@api_router.get("/tts/status")
+async def tts_status():
+    return {
+        "languages": tts_service.language_status(),
+        "supported": list(VOICE_FILES.keys()),
+    }
+
+
+class TTSRequest(BaseModel):
+    text: str
+    language: Literal["en", "ro"] = "en"
+    voice_id: Optional[str] = None
+
+
+@api_router.post("/tts/synthesize")
+async def tts_synthesize(payload: TTSRequest):
+    try:
+        result = tts_service.synthesize(payload.text, language=payload.language, voice_id=payload.voice_id)
+    except TTSUnavailableError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("TTS synthesize failed")
+        raise HTTPException(status_code=500, detail=f"TTS error: {type(e).__name__}")
+    return {
+        "audio_url": result.audio_url,
+        "duration_seconds": result.duration_seconds,
+        "language": result.language,
+        "voice_id": result.voice_id,
+        "sample_rate": result.sample_rate,
+    }
+
+
+# ============ LLM-backed Studio artifacts ============
+
+ARTIFACT_PROMPTS = {
+    "audio_overview": "Write a conversational 5-minute podcast script (2 hosts: Alex & Jordan) summarizing the sources. Output JSON with keys 'duration_seconds' (int), 'hosts' (list), 'summary' (1 paragraph), 'transcript' (full back-and-forth dialogue).",
+    "mind_map": "Extract a mind-map from the sources. Output JSON with 'nodes' (list of {id, label}) and 'edges' (list of [from_id, to_id]). Start with a 'root' node for the core concept and 4-7 spokes.",
+    "quiz": "Generate a 5-question multiple-choice quiz from the sources. Output JSON with 'questions' (list of {q, options (4 strings), answer (0-3 int), explanation}).",
+    "briefing_doc": "Write an executive briefing. Output JSON with 'title' and 'sections' (list of {heading, body}). Include Overview, Key Findings, Action Items.",
+    "faq": "Generate the 5 most likely Q&A. Output JSON with 'items' (list of {q, a}).",
+    "timeline": "Extract a chronological timeline from the sources. Output JSON with 'events' (list of {date, title, body}).",
+    "study_guide": "Build a structured study guide. Output JSON with 'title' and 'outline' (list of strings, top-level bullets).",
+}
+
+
+def _safe_json_parse(text: str) -> Optional[dict]:
+    """Best-effort: pull JSON object out of LLM output."""
+    if not text:
+        return None
+    # Strip code fences
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        # remove leading 'json' tag
+        if text.lower().startswith("json"):
+            text = text[4:]
+    # Find first { ... last }
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        return json.loads(text[start:end + 1])
+    except Exception:
+        return None
+
+
+async def llm_generate_artifact(type_: str, sources: list, settings: Settings) -> Optional[dict]:
+    """Try to generate an artifact via LLM. Returns dict or None on any failure."""
+    prompt = ARTIFACT_PROMPTS.get(type_)
+    if not prompt:
+        return None
+
+    # Build grounding from selected sources (first ~6 chunks each)
+    blocks: List[str] = []
+    for s in sources[:8]:
+        text = (s.get("content") or "").strip()
+        if not text:
+            continue
+        blocks.append(f"### {s['name']}\n{text[:2000]}")
+    if not blocks:
+        return None
+
+    system = (
+        "You are StudyFlow AI. Given study sources, produce a structured artifact. "
+        "RESPOND WITH PURE JSON ONLY — no commentary, no markdown fences. "
+        "Stay grounded in the sources; do not invent facts. Use clear, concise language."
+    )
+    sources_text = "\n\n".join(blocks)
+    user = f"Sources:\n\n{sources_text}\n\nTask: {prompt}"
+
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+    try:
+        reply = await llm_chat(
+            settings.provider,
+            settings.model or DEFAULT_MODELS.get(settings.provider, ""),
+            settings.api_key or None,
+            messages,
+            base_url=(settings.base_url or None),
+        )
+    except Exception as e:
+        logger.warning(f"Artifact LLM call failed: {e}")
+        return None
+    return _safe_json_parse(reply)
+
+
+# ============ Artifact export ============
+
+def artifact_to_markdown(art: dict) -> str:
+    """Convert an artifact's data into a human-readable markdown export."""
+    title = art.get("title") or "Untitled artifact"
+    type_ = art.get("type") or ""
+    data = art.get("data") or {}
+    created = art.get("created_at") or ""
+    nb_id = art.get("notebook_id") or ""
+
+    lines: List[str] = [f"# {title}", ""]
+    lines.append(f"_Type: {type_} · Created: {created} · Notebook: {nb_id}_")
+    lines.append("")
+
+    if type_ == "audio_overview":
+        lines += [
+            f"**Duration:** {round((data.get('duration_seconds') or 0) / 60, 1)} min",
+            f"**Hosts:** {', '.join(data.get('hosts') or [])}",
+            "",
+            "## Summary",
+            data.get("summary", ""),
+            "",
+            "## Transcript",
+            data.get("transcript", "") or data.get("transcript_preview", ""),
+        ]
+    elif type_ == "mind_map":
+        lines += ["## Concepts", ""]
+        for n in data.get("nodes") or []:
+            lines.append(f"- **{n.get('label')}**")
+        lines += ["", "## Edges", ""]
+        for e in data.get("edges") or []:
+            if isinstance(e, list) and len(e) == 2:
+                lines.append(f"- {e[0]} → {e[1]}")
+    elif type_ == "quiz":
+        for i, q in enumerate(data.get("questions") or [], 1):
+            lines.append(f"## Q{i}. {q.get('q')}")
+            for j, opt in enumerate(q.get("options") or []):
+                marker = "✅" if j == q.get("answer") else "•"
+                lines.append(f"- {marker} {opt}")
+            if q.get("explanation"):
+                lines += ["", f"_Explanation:_ {q.get('explanation')}"]
+            lines.append("")
+    elif type_ == "briefing_doc":
+        for sec in data.get("sections") or []:
+            lines.append(f"## {sec.get('heading')}")
+            lines.append(sec.get("body", ""))
+            lines.append("")
+    elif type_ == "faq":
+        for it in data.get("items") or []:
+            lines.append(f"### {it.get('q')}")
+            lines.append(it.get("a", ""))
+            lines.append("")
+    elif type_ == "timeline":
+        for ev in data.get("events") or []:
+            lines.append(f"### {ev.get('date')} — {ev.get('title')}")
+            lines.append(ev.get("body", ""))
+            lines.append("")
+    elif type_ == "study_guide":
+        for line in data.get("outline") or []:
+            lines.append(f"- {line}")
+    else:
+        lines.append("```json")
+        lines.append(json.dumps(data, indent=2))
+        lines.append("```")
+
+    return "\n".join(lines).strip() + "\n"
+
+
+@api_router.get("/notebooks/{notebook_id}/studio/{artifact_id}/export.md")
+async def export_artifact_markdown(notebook_id: str, artifact_id: str):
+    art = await db.studio_artifacts.find_one(
+        {"id": artifact_id, "notebook_id": notebook_id}, {"_id": 0}
+    )
+    if not art:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    md = artifact_to_markdown(art)
+    headers = {
+        "Content-Disposition": f'attachment; filename="{(art.get("title") or "artifact").replace(" ", "_")}.md"'
+    }
+    return StreamingResponse(iter([md]), media_type="text/markdown", headers=headers)
+
+
 # ============ Boot ============
 
 app.include_router(api_router)
+
+# Static audio served at /api/audio/<file>
+STATIC_AUDIO_DIR = Path(os.environ.get("STUDYFLOW_AUDIO_DIR", "/app/backend/static/audio"))
+STATIC_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/api/audio", StaticFiles(directory=str(STATIC_AUDIO_DIR)), name="audio")
 
 app.add_middleware(
     CORSMiddleware,

@@ -7,10 +7,20 @@ import {
   StickyNote,
   Bot,
   User as UserIcon,
+  ImagePlus,
+  X as XIcon,
+  AlertTriangle,
 } from "lucide-react";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
-import { listChat, sendChat, clearChat, createNote } from "@/lib/api";
+import {
+  listChat,
+  sendChat,
+  clearChat,
+  createNote,
+  getSettings,
+  getModelCapabilities,
+} from "@/lib/api";
 import { toast } from "sonner";
 
 const SUGGESTED = [
@@ -76,7 +86,11 @@ export default function ChatPanel({
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  const [attachments, setAttachments] = useState([]); // {mime_type,data_url,file_name}
+  const [caps, setCaps] = useState({ images: false, streaming: false });
+  const [providerLabel, setProviderLabel] = useState("mock");
   const scrollerRef = useRef(null);
+  const fileRef = useRef(null);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -84,25 +98,83 @@ export default function ChatPanel({
   }, [notebookId, sessionId]);
 
   useEffect(() => {
+    // Load provider + model capabilities so the UI can gate image uploads
+    getSettings()
+      .then((s) => {
+        setProviderLabel(s.provider || "mock");
+        const model = s.model || "mock";
+        return getModelCapabilities(model);
+      })
+      .then((c) => setCaps(c.capabilities || { images: false }))
+      .catch(() => setCaps({ images: false }));
+  }, [sessionId]);
+
+  useEffect(() => {
     const el = scrollerRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages, sending]);
 
+  const onImagePick = async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!files.length) return;
+    if (!caps.images) {
+      toast.error("Selected model has no vision", {
+        description:
+          "Switch to a vision-capable model in Settings (e.g. gpt-4o-mini, gemini-2.5-flash, claude-sonnet-4-5).",
+      });
+      return;
+    }
+    const ok = ["image/png", "image/jpeg", "image/jpg", "image/webp"];
+    for (const f of files) {
+      if (!ok.includes(f.type)) {
+        toast.error(`Unsupported file: ${f.name}`);
+        continue;
+      }
+      if (f.size > 4 * 1024 * 1024) {
+        toast.error(`Too large (max 4MB): ${f.name}`);
+        continue;
+      }
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(f);
+      });
+      setAttachments((a) => [
+        ...a,
+        { type: "image", mime_type: f.type, data_url: dataUrl, file_name: f.name },
+      ]);
+    }
+  };
+
+  const removeAttachment = (i) =>
+    setAttachments((a) => a.filter((_, idx) => idx !== i));
+
   const send = async (text) => {
     const value = (text ?? input).trim();
     if (!value || sending) return;
+    if (attachments.length && !caps.images) {
+      toast.error(
+        "The selected model does not support image input. Please choose a vision-capable model."
+      );
+      return;
+    }
     setInput("");
+    const sentAttachments = attachments;
+    setAttachments([]);
     setSending(true);
     const tempUser = {
       id: `tmp-${Date.now()}`,
       role: "user",
       content: value,
       citations: [],
+      attachments: sentAttachments,
       created_at: new Date().toISOString(),
     };
     setMessages((m) => [...m, tempUser]);
     try {
-      const [, ai] = await sendChat(notebookId, value, sessionId);
+      const [, ai] = await sendChat(notebookId, value, sessionId, sentAttachments);
       setMessages((m) =>
         m.filter((x) => x.id !== tempUser.id).concat([
           { ...tempUser, id: `${ai.id}-u` },
@@ -246,9 +318,33 @@ export default function ChatPanel({
                       : "sf-card group/msg relative"
                   }`}
                 >
+                  {m.role === "user" && m.attachments?.length > 0 && (
+                    <div
+                      className="flex flex-wrap gap-1.5 mb-2"
+                      data-testid="msg-attachments"
+                    >
+                      {m.attachments.map((a, i) => (
+                        <img
+                          key={i}
+                          src={a.data_url}
+                          alt={a.file_name || `attachment-${i}`}
+                          className="w-20 h-20 rounded-md object-cover border border-black/20"
+                        />
+                      ))}
+                    </div>
+                  )}
                   {m.role === "assistant"
                     ? renderWithCitations(m.content, m.citations)
                     : m.content}
+                  {m.role === "assistant" && m.meta?.demo && (
+                    <span
+                      data-testid="msg-demo-badge"
+                      className="ml-2 px-1.5 py-0.5 text-[9px] uppercase tracking-wider font-semibold rounded bg-amber-500/15 border border-amber-400/30 text-amber-300 align-middle"
+                      title="No real LLM key configured — this is mock content. Open Settings to wire a provider."
+                    >
+                      Demo
+                    </span>
+                  )}
                   {m.role === "assistant" && m.citations?.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 mt-3 pt-3 border-t border-white/5">
                       {m.citations.map((c, idx) => (
@@ -296,33 +392,98 @@ export default function ChatPanel({
       </div>
 
       <div className="px-6 pb-6 pt-2">
-        <div className="max-w-3xl mx-auto sf-glass rounded-2xl p-2 flex items-end gap-2">
-          <Textarea
-            data-testid="chat-input"
-            placeholder={
-              selectedCount > 0
-                ? "Ask anything about your sources…"
-                : "Add a source to start chatting"
-            }
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={onKey}
-            rows={1}
-            disabled={selectedCount === 0}
-            className="resize-none bg-transparent border-0 focus-visible:ring-0 text-sm min-h-[44px] max-h-40 leading-relaxed placeholder:text-zinc-500 text-white"
-          />
-          <button
-            data-testid="chat-send-btn"
-            onClick={() => send()}
-            disabled={!input.trim() || sending}
-            className={`w-10 h-10 shrink-0 rounded-xl flex items-center justify-center transition ${
-              input.trim() && !sending
-                ? "sf-accent-bg hover:shadow-[0_0_24px_rgba(180,255,0,0.5)]"
-                : "bg-white/5 text-zinc-500"
-            }`}
-          >
-            <Send className="w-4 h-4" />
-          </button>
+        <div className="max-w-3xl mx-auto">
+          {/* Attachments preview */}
+          {attachments.length > 0 && (
+            <div
+              className="flex flex-wrap gap-2 mb-2 sf-glass rounded-xl p-2"
+              data-testid="chat-attachments"
+            >
+              {attachments.map((a, i) => (
+                <div
+                  key={i}
+                  className="relative w-20 h-20 rounded-lg overflow-hidden border border-white/10 group"
+                  data-testid={`attachment-${i}`}
+                >
+                  <img
+                    src={a.data_url}
+                    alt={a.file_name}
+                    className="w-full h-full object-cover"
+                  />
+                  <button
+                    onClick={() => removeAttachment(i)}
+                    className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/70 backdrop-blur text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition"
+                    data-testid={`remove-attachment-${i}`}
+                  >
+                    <XIcon className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {!caps.images && attachments.length === 0 && providerLabel !== "mock" && (
+            <div className="text-[10px] text-amber-300/80 mb-1.5 flex items-center gap-1.5">
+              <AlertTriangle className="w-3 h-3" />
+              Current model is text-only · switch to a vision model to attach
+              images.
+            </div>
+          )}
+
+          <div className="sf-glass rounded-2xl p-2 flex items-end gap-2">
+            <input
+              ref={fileRef}
+              type="file"
+              hidden
+              multiple
+              accept="image/png,image/jpeg,image/webp"
+              data-testid="image-input"
+              onChange={onImagePick}
+            />
+            <button
+              onClick={() => fileRef.current?.click()}
+              disabled={!caps.images}
+              data-testid="attach-image-btn"
+              className={`w-10 h-10 shrink-0 rounded-xl flex items-center justify-center transition border ${
+                caps.images
+                  ? "bg-white/5 border-white/10 hover:bg-[#B4FF00]/10 hover:border-[#B4FF00]/30 text-zinc-300"
+                  : "bg-white/[0.02] border-white/5 text-zinc-600 cursor-not-allowed"
+              }`}
+              title={
+                caps.images
+                  ? "Attach an image"
+                  : "Selected model does not support image input"
+              }
+            >
+              <ImagePlus className="w-4 h-4" />
+            </button>
+            <Textarea
+              data-testid="chat-input"
+              placeholder={
+                selectedCount > 0
+                  ? "Ask anything about your sources…"
+                  : "Add a source to start chatting"
+              }
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={onKey}
+              rows={1}
+              disabled={selectedCount === 0}
+              className="resize-none bg-transparent border-0 focus-visible:ring-0 text-sm min-h-[44px] max-h-40 leading-relaxed placeholder:text-zinc-500 text-white"
+            />
+            <button
+              data-testid="chat-send-btn"
+              onClick={() => send()}
+              disabled={!input.trim() || sending}
+              className={`w-10 h-10 shrink-0 rounded-xl flex items-center justify-center transition ${
+                input.trim() && !sending
+                  ? "sf-accent-bg hover:shadow-[0_0_24px_rgba(180,255,0,0.5)]"
+                  : "bg-white/5 text-zinc-500"
+              }`}
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          </div>
         </div>
         <p className="text-[10px] text-zinc-600 text-center mt-2">
           Configure your AI provider in Settings · falls back to a mock model if
