@@ -22,6 +22,7 @@ import {
   ttsSynthesize,
   ttsStatus,
   exportArtifactUrl,
+  exportArtifactPdfUrl,
   API,
 } from "@/lib/api";
 import { toast } from "sonner";
@@ -695,6 +696,16 @@ export default function StudioPanel({
                 >
                   <Download className="w-3.5 h-3.5" />
                   .md
+                </a>
+                <a
+                  href={exportArtifactPdfUrl(active.notebook_id, active.id)}
+                  download
+                  data-testid="export-artifact-pdf"
+                  className="px-2 py-1.5 rounded-md text-xs text-zinc-400 hover:text-[#B4FF00] hover:bg-white/5 flex items-center gap-1.5 transition"
+                  title="Export as PDF"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  .pdf
                 </a>
                 <button
                   onClick={() => setActive(null)}

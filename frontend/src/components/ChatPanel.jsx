@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Send,
@@ -16,11 +16,13 @@ import { Button } from "@/components/ui/button";
 import {
   listChat,
   sendChat,
+  streamChat,
   clearChat,
   createNote,
   getSettings,
   getModelCapabilities,
 } from "@/lib/api";
+import CitationPopover from "@/components/CitationPopover";
 import { toast } from "sonner";
 
 const SUGGESTED = [
@@ -44,8 +46,8 @@ function TypingDots() {
   );
 }
 
-function renderWithCitations(text, citations) {
-  // Highlight [n] markers; keep simple inline rendering
+function renderWithCitations(text, citations, enrich) {
+  // Highlight [n] markers; render each marker via CitationPopover
   const parts = [];
   const re = /\[(\d+)\]/g;
   let last = 0;
@@ -55,17 +57,19 @@ function renderWithCitations(text, citations) {
     if (m.index > last) {
       parts.push(<span key={key++}>{text.slice(last, m.index)}</span>);
     }
-    const idx = parseInt(m[1], 10) - 1;
+    const idxNum = parseInt(m[1], 10);
+    const idx = idxNum - 1;
     const c = citations?.[idx];
+    const ec = enrich ? enrich(c) : c;
     parts.push(
-      <span
-        key={key++}
-        data-testid={`inline-citation-${m[1]}`}
-        className="sf-chip mx-0.5 align-baseline"
-        title={c?.snippet || `Source ${m[1]}`}
-      >
-        [{m[1]}] {c?.source_name || ""}
-      </span>
+      <CitationPopover key={key++} citation={ec} index={idxNum}>
+        <span
+          data-testid={`inline-citation-${m[1]}`}
+          className="sf-chip mx-0.5 align-baseline"
+        >
+          [{m[1]}] {c?.source_name || ""}
+        </span>
+      </CitationPopover>
     );
     last = m.index + m[0].length;
   }
@@ -89,8 +93,22 @@ export default function ChatPanel({
   const [attachments, setAttachments] = useState([]); // {mime_type,data_url,file_name}
   const [caps, setCaps] = useState({ images: false, streaming: false });
   const [providerLabel, setProviderLabel] = useState("mock");
+  const [streamingEnabled, setStreamingEnabled] = useState(true);
   const scrollerRef = useRef(null);
   const fileRef = useRef(null);
+  const streamCtrlRef = useRef(null);
+
+  // Map source_id → { type, url } for richer citation popovers
+  const sourceMeta = useMemo(() => {
+    const map = {};
+    for (const s of sources || []) {
+      map[s.id] = { source_type: s.type, source_url: s.url || null };
+    }
+    return map;
+  }, [sources]);
+
+  const enrichCitation = (c) =>
+    c ? { ...c, ...(sourceMeta[c.source_id] || {}) } : c;
 
   useEffect(() => {
     if (!sessionId) return;
@@ -102,8 +120,9 @@ export default function ChatPanel({
     getSettings()
       .then((s) => {
         setProviderLabel(s.provider || "mock");
-        const model = s.model || "mock";
-        return getModelCapabilities(model);
+        setStreamingEnabled(s.streaming ?? true);
+        const model = s.model || (s.provider === "mock" ? "mock" : "");
+        return getModelCapabilities(model || "mock");
       })
       .then((c) => setCaps(c.capabilities || { images: false }))
       .catch(() => setCaps({ images: false }));
@@ -164,14 +183,79 @@ export default function ChatPanel({
     const sentAttachments = attachments;
     setAttachments([]);
     setSending(true);
+    const tempUserId = `tmp-u-${Date.now()}`;
+    const tempAiId = `tmp-a-${Date.now()}`;
     const tempUser = {
-      id: `tmp-${Date.now()}`,
+      id: tempUserId,
       role: "user",
       content: value,
       citations: [],
       attachments: sentAttachments,
       created_at: new Date().toISOString(),
     };
+
+    // Choose streaming when (a) feature flag on, (b) provider is mock OR
+    // capabilities.streaming === true. Mock always supports our fake stream.
+    const useStream =
+      streamingEnabled &&
+      (providerLabel === "mock" || caps.streaming);
+
+    if (useStream) {
+      // Optimistic user bubble + a streaming assistant placeholder
+      const placeholder = {
+        id: tempAiId,
+        role: "assistant",
+        content: "",
+        citations: [],
+        meta: { streaming: true },
+        created_at: new Date().toISOString(),
+      };
+      setMessages((m) => [...m, tempUser, placeholder]);
+
+      let acc = "";
+      const ctrl = streamChat(notebookId, value, sessionId, sentAttachments, {
+        onMeta: () => {},
+        onToken: (t) => {
+          acc += t;
+          setMessages((m) =>
+            m.map((x) => (x.id === tempAiId ? { ...x, content: acc } : x))
+          );
+        },
+        onCitations: (cs) => {
+          setMessages((m) =>
+            m.map((x) => (x.id === tempAiId ? { ...x, citations: cs || [] } : x))
+          );
+        },
+        onDone: (finalMsg) => {
+          setMessages((m) =>
+            m
+              .map((x) =>
+                x.id === tempUserId
+                  ? { ...tempUser, id: `${finalMsg.id}-u` }
+                  : x.id === tempAiId
+                  ? finalMsg
+                  : x
+              )
+          );
+          setSending(false);
+          streamCtrlRef.current = null;
+          onSessionUpdated?.();
+        },
+        onError: (err) => {
+          toast.error("Streaming failed; please retry.");
+          // Strip the placeholder + temp user so the user can retry cleanly
+          setMessages((m) => m.filter((x) => x.id !== tempUserId && x.id !== tempAiId));
+          setSending(false);
+          streamCtrlRef.current = null;
+          // restore the input so they can retry
+          setInput(value);
+        },
+      });
+      streamCtrlRef.current = ctrl;
+      return;
+    }
+
+    // Non-streaming fallback
     setMessages((m) => [...m, tempUser]);
     try {
       const [, ai] = await sendChat(notebookId, value, sessionId, sentAttachments);
@@ -334,8 +418,14 @@ export default function ChatPanel({
                     </div>
                   )}
                   {m.role === "assistant"
-                    ? renderWithCitations(m.content, m.citations)
+                    ? renderWithCitations(m.content, m.citations, enrichCitation)
                     : m.content}
+                  {m.role === "assistant" && m.meta?.streaming && !m.content && (
+                    <span
+                      data-testid="msg-streaming-indicator"
+                      className="inline-block w-1.5 h-3 bg-[#B4FF00] align-middle ml-1 animate-pulse rounded-sm"
+                    />
+                  )}
                   {m.role === "assistant" && m.meta?.demo && (
                     <span
                       data-testid="msg-demo-badge"
@@ -348,13 +438,15 @@ export default function ChatPanel({
                   {m.role === "assistant" && m.citations?.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 mt-3 pt-3 border-t border-white/5">
                       {m.citations.map((c, idx) => (
-                        <span
+                        <CitationPopover
                           key={idx}
-                          className="sf-chip"
-                          title={c.snippet}
+                          citation={enrichCitation(c)}
+                          index={idx + 1}
                         >
-                          [{idx + 1}] {c.source_name}
-                        </span>
+                          <span className="sf-chip" data-testid={`citation-chip-${idx + 1}`}>
+                            [{idx + 1}] {c.source_name}
+                          </span>
+                        </CitationPopover>
                       ))}
                     </div>
                   )}

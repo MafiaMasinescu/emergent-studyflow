@@ -57,6 +57,8 @@ export const ttsSynthesize = (text, language = "en") =>
 // Artifact export
 export const exportArtifactUrl = (nbId, artifactId) =>
   `${API}/notebooks/${nbId}/studio/${artifactId}/export.md`;
+export const exportArtifactPdfUrl = (nbId, artifactId) =>
+  `${API}/notebooks/${nbId}/studio/${artifactId}/export.pdf`;
 
 // Sessions
 export const listSessions = (nbId) =>
@@ -81,6 +83,106 @@ export const sendChat = (nbId, content, sid, attachments = []) =>
       { params: sid ? { session_id: sid } : {} }
     )
     .then((r) => r.data);
+
+/**
+ * Stream a chat reply via SSE.
+ *
+ * Usage:
+ *   const ctrl = streamChat(nbId, "hello", sid, [], {
+ *     onMeta:  (m) => { ... },
+ *     onToken: (t) => { ... },        // each text slice
+ *     onCitations: (c) => { ... },
+ *     onDone:  (assistantMsg) => { ... },
+ *     onError: (err) => { ... },
+ *   });
+ *   // ctrl.abort()  → cancel
+ *
+ * Falls back gracefully to non-streaming sendChat if the connection cannot
+ * be opened (network blocked / proxy buffering, etc.). The fallback handler
+ * still calls onDone with the final assistant message.
+ */
+export function streamChat(nbId, content, sid, attachments = [], handlers = {}) {
+  const ctrl = new AbortController();
+  const url = `${API}/notebooks/${nbId}/chat/stream${
+    sid ? `?session_id=${encodeURIComponent(sid)}` : ""
+  }`;
+  const safe = (fn, ...args) => {
+    try {
+      fn?.(...args);
+    } catch {
+      /* swallow handler errors */
+    }
+  };
+
+  (async () => {
+    let opened = false;
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({ content, attachments }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok || !res.body) {
+        throw new Error(`stream HTTP ${res.status}`);
+      }
+      opened = true;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      // SSE: split on blank line
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const events = buf.split("\n\n");
+        buf = events.pop() || "";
+        for (const evt of events) {
+          const lines = evt.split("\n").filter((l) => l.startsWith("data:"));
+          if (!lines.length) continue;
+          const payload = lines.map((l) => l.slice(5).trim()).join("");
+          if (!payload) continue;
+          let obj;
+          try {
+            obj = JSON.parse(payload);
+          } catch {
+            continue;
+          }
+          if (obj.type === "meta") safe(handlers.onMeta, obj);
+          else if (obj.type === "token") safe(handlers.onToken, obj.text || "");
+          else if (obj.type === "citations") safe(handlers.onCitations, obj.citations || []);
+          else if (obj.type === "done") safe(handlers.onDone, obj.assistant_message);
+          else if (obj.type === "error") safe(handlers.onError, new Error(obj.message));
+        }
+      }
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      // Streaming unavailable → fall back to non-streaming once
+      if (!opened) {
+        try {
+          const [, ai] = await sendChat(nbId, content, sid, attachments);
+          safe(handlers.onMeta, {
+            type: "meta",
+            user_message: null,
+            session_id: sid,
+            streaming: false,
+            demo: !!ai?.meta?.demo,
+          });
+          safe(handlers.onToken, ai?.content || "");
+          safe(handlers.onCitations, ai?.citations || []);
+          safe(handlers.onDone, ai);
+          return;
+        } catch (e2) {
+          safe(handlers.onError, e2);
+          return;
+        }
+      }
+      safe(handlers.onError, err);
+    }
+  })();
+
+  return ctrl;
+}
 export const clearChat = (nbId, sid) =>
   client
     .delete(`/notebooks/${nbId}/chat`, { params: sid ? { session_id: sid } : {} })

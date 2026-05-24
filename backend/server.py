@@ -18,6 +18,7 @@ import httpx
 
 from llm_client import (
     llm_chat,
+    llm_chat_stream,
     DEFAULT_MODELS,
     PROVIDER_LABELS,
     PROVIDER_MODELS,
@@ -1036,10 +1037,26 @@ class TTSRequest(BaseModel):
     voice_id: Optional[str] = None
 
 
+# Hard cap on raw input text length so Piper doesn't OOM on huge inputs.
+# Piper synthesis is roughly real-time on CPU; ~2000 chars ≈ 60-90s of audio.
+TTS_MAX_CHARS = 4000
+
+
 @api_router.post("/tts/synthesize")
 async def tts_synthesize(payload: TTSRequest):
+    text = (payload.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Empty text for synthesis")
+    if len(text) > TTS_MAX_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"Text too long for prototype TTS ({len(text)} chars; limit {TTS_MAX_CHARS}). "
+                f"Trim the input or split it into multiple passes."
+            ),
+        )
     try:
-        result = tts_service.synthesize(payload.text, language=payload.language, voice_id=payload.voice_id)
+        result = tts_service.synthesize(text, language=payload.language, voice_id=payload.voice_id)
     except TTSUnavailableError as e:
         raise HTTPException(status_code=503, detail=str(e))
     except ValueError as e:
@@ -1213,6 +1230,422 @@ async def export_artifact_markdown(notebook_id: str, artifact_id: str):
         "Content-Disposition": f'attachment; filename="{(art.get("title") or "artifact").replace(" ", "_")}.md"'
     }
     return StreamingResponse(iter([md]), media_type="text/markdown", headers=headers)
+
+
+# ---- PDF export (reportlab) -------------------------------------------------
+#
+# We reuse the markdown body and render it as flowables. This keeps the
+# rendering logic in one place and works for every artifact type, including
+# audio-overview transcripts and study guides. Mind-map nodes are flattened
+# to a bullet list (full visual mind-map → PDF is out of scope for this
+# stabilisation iteration; see TODO below).
+#
+# TODO (post-Tauri): Render mind-map / timeline visuals to PDF via Playwright
+# or matplotlib. For now we ship a clean textual fallback.
+
+
+def _build_pdf_for_artifact(art: dict) -> bytes:
+    """Render an artifact to a clean A4 PDF and return the bytes."""
+    from io import BytesIO
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import cm
+    from reportlab.lib.colors import HexColor
+    from reportlab.platypus import (
+        SimpleDocTemplate,
+        Paragraph,
+        Spacer,
+        ListFlowable,
+        ListItem,
+        HRFlowable,
+        KeepTogether,
+    )
+
+    buf = BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=2 * cm,
+        rightMargin=2 * cm,
+        topMargin=2 * cm,
+        bottomMargin=2 * cm,
+        title=art.get("title") or "StudyFlow Artifact",
+        author="StudyFlow AI",
+    )
+
+    styles = getSampleStyleSheet()
+    h1 = ParagraphStyle(
+        "h1",
+        parent=styles["Title"],
+        fontSize=22,
+        leading=26,
+        textColor=HexColor("#111111"),
+        spaceAfter=6,
+    )
+    meta = ParagraphStyle(
+        "meta",
+        parent=styles["Normal"],
+        fontSize=9,
+        textColor=HexColor("#777777"),
+        spaceAfter=14,
+    )
+    h2 = ParagraphStyle(
+        "h2",
+        parent=styles["Heading2"],
+        fontSize=14,
+        leading=18,
+        textColor=HexColor("#1a1a1a"),
+        spaceBefore=14,
+        spaceAfter=6,
+    )
+    body = ParagraphStyle(
+        "body",
+        parent=styles["BodyText"],
+        fontSize=10.5,
+        leading=15,
+        textColor=HexColor("#222222"),
+        spaceAfter=8,
+    )
+
+    flow: list = []
+    title = art.get("title") or "Untitled artifact"
+    flow.append(Paragraph(title, h1))
+    meta_line = (
+        f"Type: {art.get('type','')} &nbsp;·&nbsp; "
+        f"Created: {art.get('created_at','')} &nbsp;·&nbsp; "
+        f"Notebook: {art.get('notebook_id','')}"
+    )
+    if (art.get("data") or {}).get("_meta", {}).get("demo"):
+        meta_line += " &nbsp;·&nbsp; <b>DEMO</b>"
+    flow.append(Paragraph(meta_line, meta))
+    flow.append(HRFlowable(width="100%", thickness=0.5, color=HexColor("#dddddd"), spaceAfter=10))
+
+    data = art.get("data") or {}
+    type_ = art.get("type") or ""
+
+    def _safe(s: object) -> str:
+        return (str(s) if s is not None else "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    if type_ == "audio_overview":
+        dur = data.get("duration_seconds") or 0
+        flow.append(Paragraph(f"<b>Duration:</b> {round(dur/60,1)} min", body))
+        hosts = data.get("hosts") or []
+        if hosts:
+            flow.append(Paragraph(f"<b>Hosts:</b> {_safe(', '.join(hosts))}", body))
+        flow.append(Paragraph("Summary", h2))
+        flow.append(Paragraph(_safe(data.get("summary", "")), body))
+        if data.get("transcript") or data.get("transcript_preview"):
+            flow.append(Paragraph("Transcript", h2))
+            for line in (data.get("transcript") or data.get("transcript_preview") or "").split("\n"):
+                if line.strip():
+                    flow.append(Paragraph(_safe(line), body))
+    elif type_ == "mind_map":
+        flow.append(Paragraph("Concepts", h2))
+        items = [ListItem(Paragraph(_safe(n.get("label")), body)) for n in (data.get("nodes") or [])]
+        if items:
+            flow.append(ListFlowable(items, bulletType="bullet"))
+        edges = data.get("edges") or []
+        if edges:
+            flow.append(Paragraph("Edges", h2))
+            for e in edges:
+                if isinstance(e, list) and len(e) == 2:
+                    flow.append(Paragraph(f"{_safe(e[0])} → {_safe(e[1])}", body))
+    elif type_ == "quiz":
+        for i, q in enumerate(data.get("questions") or [], 1):
+            flow.append(Paragraph(f"Q{i}. {_safe(q.get('q',''))}", h2))
+            opts = q.get("options") or []
+            answer_idx = q.get("answer")
+            opt_items = []
+            for j, opt in enumerate(opts):
+                marker = "✓" if j == answer_idx else "•"
+                opt_items.append(ListItem(Paragraph(f"{marker} {_safe(opt)}", body)))
+            if opt_items:
+                flow.append(ListFlowable(opt_items, bulletType="bullet"))
+            if q.get("explanation"):
+                flow.append(Paragraph(f"<i>Explanation:</i> {_safe(q.get('explanation'))}", body))
+            flow.append(Spacer(1, 6))
+    elif type_ == "briefing_doc":
+        for sec in data.get("sections") or []:
+            flow.append(Paragraph(_safe(sec.get("heading", "")), h2))
+            flow.append(Paragraph(_safe(sec.get("body", "")), body))
+    elif type_ == "faq":
+        for it in data.get("items") or []:
+            flow.append(KeepTogether([
+                Paragraph(_safe(it.get("q", "")), h2),
+                Paragraph(_safe(it.get("a", "")), body),
+            ]))
+    elif type_ == "timeline":
+        for ev in data.get("events") or []:
+            flow.append(Paragraph(f"{_safe(ev.get('date',''))} — {_safe(ev.get('title',''))}", h2))
+            flow.append(Paragraph(_safe(ev.get("body", "")), body))
+    elif type_ == "study_guide":
+        items = [ListItem(Paragraph(_safe(line), body)) for line in (data.get("outline") or [])]
+        if items:
+            flow.append(ListFlowable(items, bulletType="bullet"))
+    else:
+        # Generic fallback: dump the markdown body as plain paragraphs
+        md_text = artifact_to_markdown(art)
+        for line in md_text.split("\n"):
+            if line.strip():
+                flow.append(Paragraph(_safe(line), body))
+
+    flow.append(Spacer(1, 16))
+    flow.append(HRFlowable(width="100%", thickness=0.5, color=HexColor("#eeeeee")))
+    flow.append(Paragraph("Generated by StudyFlow AI", meta))
+
+    doc.build(flow)
+    return buf.getvalue()
+
+
+@api_router.get("/notebooks/{notebook_id}/studio/{artifact_id}/export.pdf")
+async def export_artifact_pdf(notebook_id: str, artifact_id: str):
+    art = await db.studio_artifacts.find_one(
+        {"id": artifact_id, "notebook_id": notebook_id}, {"_id": 0}
+    )
+    if not art:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    try:
+        pdf_bytes = _build_pdf_for_artifact(art)
+    except Exception as e:
+        logger.exception("PDF export failed")
+        raise HTTPException(status_code=500, detail=f"PDF export error: {type(e).__name__}")
+    headers = {
+        "Content-Disposition": (
+            f'attachment; filename="{(art.get("title") or "artifact").replace(" ", "_")}.pdf"'
+        )
+    }
+    return StreamingResponse(iter([pdf_bytes]), media_type="application/pdf", headers=headers)
+
+
+# ============ Streaming chat ============
+#
+# `POST /api/notebooks/{id}/chat/stream`
+#
+# Streams the assistant reply as Server-Sent Events. Falls back to "fake"
+# token streaming for mock provider and providers without native streaming.
+#
+# Event protocol (one JSON object per `data:` line):
+#   {"type":"meta", "user_message": {...}, "session_id": "...", "provider": "...", "model": "...", "demo": bool}
+#   {"type":"token", "text": "..."}                  (repeated)
+#   {"type":"citations", "citations": [...]}
+#   {"type":"done", "assistant_message": {...}}
+#   {"type":"error", "message": "..."}
+#
+# Frontend appends tokens to a placeholder assistant bubble, then replaces the
+# bubble with the full persisted `assistant_message` once `done` arrives.
+
+async def _fake_stream_text(text: str, chunk_size: int = 18) -> AsyncIterator[str]:
+    """Yield a non-streaming reply in small slices so the UI animates nicely."""
+    import asyncio
+    if not text:
+        return
+    i = 0
+    while i < len(text):
+        yield text[i:i + chunk_size]
+        i += chunk_size
+        await asyncio.sleep(0.02)
+
+
+@api_router.post("/notebooks/{notebook_id}/chat/stream")
+async def send_chat_stream(notebook_id: str, payload: ChatSend, session_id: Optional[str] = None):
+    nb = await db.notebooks.find_one({"id": notebook_id})
+    if not nb:
+        raise HTTPException(status_code=404, detail="Notebook not found")
+
+    # Resolve session (same logic as /chat)
+    session: Optional[dict] = None
+    if session_id:
+        session = await db.chat_sessions.find_one(
+            {"id": session_id, "notebook_id": notebook_id}, {"_id": 0}
+        )
+    if not session:
+        session_obj = await ensure_default_session(notebook_id)
+        session = session_obj.model_dump()
+    sid = session["id"]
+
+    # Retrieval
+    selected_sources = await db.sources.find(
+        {"notebook_id": notebook_id, "selected": True}, {"_id": 0}
+    ).to_list(500)
+    selected_ids = {s["id"] for s in selected_sources}
+    all_chunks = await db.source_chunks.find(
+        {"notebook_id": notebook_id, "source_id": {"$in": list(selected_ids)}}, {"_id": 0}
+    ).to_list(5000) if selected_ids else []
+    top = bm25_top_k(payload.content, all_chunks, k=5) if all_chunks else []
+    top_chunks = [c for c, _ in top]
+
+    # History
+    history = await db.chat_messages.find(
+        {"notebook_id": notebook_id, "session_id": sid}, {"_id": 0}
+    ).sort("created_at", 1).to_list(200)
+
+    # Persist user message
+    attachments_payload = [a.model_dump() for a in (payload.attachments or [])]
+    user_msg = ChatMessage(
+        notebook_id=notebook_id,
+        session_id=sid,
+        role="user",
+        content=payload.content,
+        attachments=attachments_payload,
+    )
+    await db.chat_messages.insert_one(mongo_doc(user_msg))
+
+    settings = await get_settings_doc()
+    provider_used = settings.provider or "mock"
+    model_used = settings.model or DEFAULT_MODELS.get(provider_used, "")
+    caps = get_capabilities(model_used)
+
+    # Drop images if model can't see them
+    if attachments_payload and not caps.get("images"):
+        attachments_payload = []
+
+    use_real = (
+        settings.provider
+        and settings.provider != "mock"
+        and (settings.api_key or settings.provider == "ollama")
+    )
+
+    async def event_gen() -> AsyncIterator[bytes]:
+        # Meta first
+        meta = {
+            "type": "meta",
+            "user_message": user_msg.model_dump(),
+            "session_id": sid,
+            "provider": provider_used,
+            "model": model_used,
+            "streaming": True,
+            "supports_streaming": bool(caps.get("streaming")),
+            "demo": not use_real,
+        }
+        yield f"data: {json.dumps(meta)}\n\n".encode("utf-8")
+
+        accumulated_parts: list = []
+        used_mock = False
+        citations_payload: list = []
+
+        try:
+            if use_real:
+                messages = build_grounded_messages(payload.content, top_chunks, history)
+                if caps.get("streaming"):
+                    # True streaming
+                    try:
+                        async for chunk in llm_chat_stream(
+                            settings.provider,
+                            model_used,
+                            settings.api_key or None,
+                            messages,
+                            base_url=(settings.base_url or None),
+                        ):
+                            accumulated_parts.append(chunk)
+                            yield f"data: {json.dumps({'type':'token','text':chunk})}\n\n".encode("utf-8")
+                    except httpx.HTTPStatusError as e:
+                        logger.warning(f"Stream HTTP {e.response.status_code}")
+                        fallback = (
+                            f"⚠️ LLM provider returned HTTP {e.response.status_code}. "
+                            f"Falling back to a grounded mock summary.\n\n"
+                            + build_mock_response(payload.content, top_chunks, selected_sources)["content"]
+                        )
+                        accumulated_parts = [fallback]
+                        used_mock = True
+                        async for slice_ in _fake_stream_text(fallback):
+                            yield f"data: {json.dumps({'type':'token','text':slice_})}\n\n".encode("utf-8")
+                    except Exception as e:
+                        logger.exception("Streaming LLM failed")
+                        fallback = (
+                            f"⚠️ Could not reach the LLM ({type(e).__name__}). Using mock fallback.\n\n"
+                            + build_mock_response(payload.content, top_chunks, selected_sources)["content"]
+                        )
+                        accumulated_parts = [fallback]
+                        used_mock = True
+                        async for slice_ in _fake_stream_text(fallback):
+                            yield f"data: {json.dumps({'type':'token','text':slice_})}\n\n".encode("utf-8")
+                else:
+                    # Provider doesn't expose streaming → call llm_chat then fake-stream
+                    try:
+                        reply_text = await llm_chat(
+                            settings.provider,
+                            model_used,
+                            settings.api_key or None,
+                            messages,
+                            base_url=(settings.base_url or None),
+                        )
+                    except Exception as e:
+                        logger.warning(f"Non-streaming LLM failed: {e}")
+                        reply_text = (
+                            f"⚠️ Could not reach the LLM ({type(e).__name__}). Using mock fallback.\n\n"
+                            + build_mock_response(payload.content, top_chunks, selected_sources)["content"]
+                        )
+                        used_mock = True
+                    accumulated_parts = [reply_text or ""]
+                    async for slice_ in _fake_stream_text(reply_text or ""):
+                        yield f"data: {json.dumps({'type':'token','text':slice_})}\n\n".encode("utf-8")
+
+                # Build citations from retrieved chunks
+                for c in top_chunks[:5]:
+                    citations_payload.append({
+                        "source_id": c["source_id"],
+                        "source_name": c["source_name"],
+                        "snippet": (c.get("text") or "")[:240],
+                    })
+            else:
+                # Mock provider — fake-stream the mock reply
+                mock = build_mock_response(payload.content, top_chunks, selected_sources)
+                reply_text = mock["content"]
+                citations_payload = mock["citations"]
+                used_mock = True
+                accumulated_parts = [reply_text]
+                async for slice_ in _fake_stream_text(reply_text):
+                    yield f"data: {json.dumps({'type':'token','text':slice_})}\n\n".encode("utf-8")
+
+            yield f"data: {json.dumps({'type':'citations','citations':citations_payload})}\n\n".encode("utf-8")
+
+            full_text = "".join(accumulated_parts)
+            citations = [Citation(**c) for c in citations_payload]
+            ai_msg = ChatMessage(
+                notebook_id=notebook_id,
+                session_id=sid,
+                role="assistant",
+                content=full_text,
+                citations=citations,
+                meta={
+                    "used_mock": used_mock,
+                    "provider": provider_used,
+                    "model": model_used,
+                    "demo": used_mock,
+                    "streamed": True,
+                },
+            )
+            await db.chat_messages.insert_one(mongo_doc(ai_msg))
+
+            # Update session metadata + auto-title from first user message
+            new_title = session.get("title", "")
+            if (session.get("message_count", 0) == 0):
+                snippet = payload.content.strip()[:60]
+                if snippet:
+                    new_title = snippet
+            await db.chat_sessions.update_one(
+                {"id": sid},
+                {"$inc": {"message_count": 2}, "$set": {"updated_at": utcnow_iso(), "title": new_title or session.get("title", "New chat")}},
+            )
+            await db.notebooks.update_one({"id": notebook_id}, {"$set": {"updated_at": utcnow_iso()}})
+
+            yield (
+                f"data: {json.dumps({'type':'done','assistant_message': ai_msg.model_dump()})}\n\n"
+            ).encode("utf-8")
+        except Exception as e:
+            logger.exception("Stream generator crashed")
+            err = {"type": "error", "message": f"{type(e).__name__}: {e}"}
+            yield f"data: {json.dumps(err)}\n\n".encode("utf-8")
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",  # disable proxy buffering
+            "Connection": "keep-alive",
+        },
+    )
 
 
 # ============ Boot ============

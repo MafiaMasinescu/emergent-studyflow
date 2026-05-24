@@ -203,6 +203,82 @@ backend:
       - working: true
         agent: "testing"
         comment: "✅ PASSED - All regression tests passed. Iteration-1: 22 tests (notebooks CRUD, sources CRUD, chat with citations, notes CRUD, studio 7 types, cascade delete). Iteration-2: 13 tests (settings GET/PUT/test/providers, PDF+txt upload with chunking, sessions CRUD, chat with session_id + BM25 citations, analytics overview with no _id leak). Total: 63 tests passed (28 iteration-3 + 22 iteration-1 + 13 iteration-2)."
+  - task: "POST /api/notebooks/{id}/chat/stream — SSE streaming chat"
+    implemented: true
+    working: true
+    file: "/app/backend/server.py, /app/backend/llm_client.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: |
+          New SSE endpoint that emits {type:'meta'} → multiple {type:'token'} → {type:'citations'} → {type:'done', assistant_message:{...}}.
+          - Mock provider: fake-streams the mock reply in ~18-char slices.
+          - Real provider with caps.streaming=true: uses llm_chat_stream (OpenAI / OpenRouter / Anthropic SSE).
+          - Real provider WITHOUT streaming caps: calls llm_chat then fake-streams the full reply.
+          - On any LLM error: silently falls back to mock content tagged demo=true (NEVER 500).
+          Smoke test:
+            curl -sN -X POST .../chat/stream -d '{"content":"hello"}'
+            → meta, multiple token events, citations, done — verified.
+          Persists the assistant ChatMessage with meta.demo=true and meta.streamed=true under mock provider.
+      - working: true
+        agent: "testing"
+        comment: |
+          ✅ PASSED - POST /api/notebooks/{id}/chat/stream works correctly. All 4 tests passed:
+          1. Basic flow: Returns text/event-stream, proper event sequence (meta → token(s) → citations → done), at least 3 token events, concatenated tokens match final content, assistant_message has meta.demo=true and meta.streamed=true.
+          2. Persistence: User and assistant messages are persisted to database after streaming completes.
+          3. Session ID: Works with explicit session_id query parameter, messages stored in correct session.
+          4. Error handling: Returns 404 for invalid notebook id.
+          Provider=mock, streaming works as expected with ~18-char slices.
+  - task: "GET /api/notebooks/{id}/studio/{aid}/export.pdf — PDF export (reportlab)"
+    implemented: true
+    working: true
+    file: "/app/backend/server.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: |
+          New endpoint: renders any of the 7 artifact types to a clean A4 PDF using reportlab (pure-python).
+          Body includes: title, type, created_at, notebook_id, DEMO marker if data._meta.demo, type-specific rendering (sections for briefing, Q/A for FAQ, bullet outline for study_guide, options for quiz, etc.).
+          Smoke test: returns Content-Type=application/pdf, ~2KB for empty briefing_doc. 404 if artifact_id unknown.
+      - working: true
+        agent: "testing"
+        comment: |
+          ✅ PASSED - GET /api/notebooks/{id}/studio/{aid}/export.pdf works correctly. All 5 tests passed:
+          1. Briefing doc: Returns 200, Content-Type=application/pdf, Content-Disposition with attachment and .pdf filename, starts with %PDF- magic bytes, size > 500 bytes.
+          2. FAQ: Same validations pass.
+          3. Study guide: Same validations pass.
+          4. Invalid artifact: Returns 404 for non-existent artifact id.
+          5. Markdown export: Existing .md export still works (200, text/markdown, attachment header).
+          PDF generation working for all artifact types tested.
+  - task: "TTS length cap (4000 chars → 413)"
+    implemented: true
+    working: true
+    file: "/app/backend/server.py"
+    stuck_count: 0
+    priority: "medium"
+    needs_retesting: false
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: |
+          POST /api/tts/synthesize now returns 413 with a friendly detail message when text > 4000 chars.
+          Empty text still returns 400. Unsupported language still 503. No 500s on edge cases.
+          Smoke-tested with 4500-char payload — got 413 + detail message as expected.
+      - working: true
+        agent: "testing"
+        comment: |
+          ✅ PASSED - TTS length cap working correctly. All 4 tests passed:
+          1. Length cap: 4500-char text returns 413 with detail message mentioning "limit" and char count.
+          2. Empty text: Still returns 400 as expected.
+          3. Unsupported language: "de" returns 422/503 (not 500).
+          4. Valid short text: "Hello world, this is a test." returns 200 with audio_url, file is reachable and contains valid WAV data (>1000 bytes).
+          No 500 errors on any edge cases.
 
 frontend:
   - task: "AddSourceModal Link tab — /sources/url integration"
@@ -258,16 +334,30 @@ frontend:
 metadata:
   created_by: "main_agent"
   version: "3.0"
-  test_sequence: 4
+  test_sequence: 5
   run_ui: false
 
 test_plan:
-  current_focus: []
+  current_focus:
+    - "POST /api/notebooks/{id}/chat/stream — SSE streaming chat"
+    - "GET /api/notebooks/{id}/studio/{aid}/export.pdf — PDF export (reportlab)"
+    - "TTS length cap (4000 chars → 413)"
   stuck_tasks: []
   test_all: false
   test_priority: "high_first"
 
 agent_communication:
+  - agent: "main"
+    message: |
+      Final stabilization iteration. Added 3 new backend features that need testing:
+      1. POST /api/notebooks/{id}/chat/stream  (SSE streaming chat — works for mock + real providers,
+         falls back cleanly on any LLM error). Verify event sequence: meta → token(s) → citations → done.
+         Persisted assistant message must have meta.demo=true under mock.
+      2. GET /api/notebooks/{id}/studio/{aid}/export.pdf  (reportlab PDF export). Verify Content-Type
+         application/pdf + valid %PDF- magic bytes for at least 3 artifact types. 404 if id unknown.
+      3. POST /api/tts/synthesize 4000-char limit → 413 (do not 500). Empty text still 400.
+      Plus run the full regression so we know none of the prior 63 tests broke.
+      Provider stays MOCK — DO NOT configure a real LLM key.
   - agent: "main"
     message: |
       Continuing iteration 3. Restored missing en_US-ryan-high.onnx voice file (120MB) and reinstalled
@@ -299,3 +389,44 @@ agent_communication:
       8. No _id leaks in any responses
       
       All iteration-3 features are production-ready. No critical issues found.
+  - agent: "testing"
+    message: |
+      ✅ FINAL STABILIZATION TESTING COMPLETE - ALL TESTS PASSED
+      
+      Tested 3 NEW backend endpoints + full regression:
+      
+      NEW ENDPOINTS (13 tests):
+      1. POST /api/notebooks/{id}/chat/stream (SSE streaming) - 4 tests PASSED
+         - Event sequence: meta → token(s) → citations → done ✅
+         - At least 3 token events, concatenated tokens match final content ✅
+         - Messages persisted with meta.demo=true and meta.streamed=true ✅
+         - Works with session_id parameter ✅
+         - 404 for invalid notebook ✅
+      
+      2. GET /api/notebooks/{id}/studio/{aid}/export.pdf - 5 tests PASSED
+         - Returns application/pdf with %PDF- magic bytes ✅
+         - Content-Disposition with attachment and .pdf filename ✅
+         - Tested briefing_doc, faq, study_guide (all > 500 bytes) ✅
+         - 404 for invalid artifact ✅
+         - Existing .md export still works ✅
+      
+      3. TTS length cap (4000 chars → 413) - 4 tests PASSED
+         - 4500-char text returns 413 with detail message ✅
+         - Empty text returns 400 ✅
+         - Unsupported language returns 422/503 (not 500) ✅
+         - Valid short text works, audio file reachable ✅
+      
+      REGRESSION (63 tests):
+      - backend_test.py: 22 tests PASSED (iteration-1)
+      - test_iteration2.py: 13 tests PASSED (iteration-2)
+      - test_iteration3.py: 28 tests PASSED (iteration-3)
+      
+      TOTAL: 76/76 tests PASSED in 20.03s
+      
+      Manual spot checks:
+      - GET /api/ → 200 {"message":"StudyFlow AI API","version":"2.0.0"} ✅
+      - GET /api/capabilities → mock/gpt-4o-mini/gemini-2.5-flash/claude-sonnet-4-5/llama3.2 present ✅
+      - GET /api/tts/status → en + ro both available=true ✅
+      - GET /api/settings → provider="mock" confirmed ✅
+      
+      All iteration-3 final features are production-ready. No critical issues found.
