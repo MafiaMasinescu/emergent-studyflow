@@ -161,7 +161,7 @@ export default function Analytics() {
   }, []);
 
   const t = data?.totals || {};
-  const activity = data?.activity_30d || [];
+  const activity = useMemo(() => data?.activity_30d || [], [data]);
   const topNotebooks = data?.top_notebooks || [];
 
   const messagesToday = useMemo(() => {
