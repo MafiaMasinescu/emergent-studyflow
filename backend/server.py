@@ -973,7 +973,7 @@ async def list_capabilities():
     return {"models": MODEL_CAPABILITIES}
 
 
-@api_router.get("/capabilities/{model}")
+@api_router.get("/capabilities/{model:path}")
 async def model_capabilities(model: str):
     return {"model": model, "capabilities": get_capabilities(model)}
 
